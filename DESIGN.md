@@ -26,13 +26,14 @@
 ```text
 Source/
   PluginProcessor.h       AudioProcessor、パラメータ、解析状態
-  PluginProcessor.cpp     processBlock、FFT、周波数フィルター、状態保存
+  PluginProcessor.cpp     processBlock、STFT、複素スペクトルマスク、状態保存
   PluginEditor.h          Editorの状態とマウス操作宣言
   PluginEditor.cpp        カスタム描画、矩形操作、パラメータ操作
+Resources/
+  logo.png                ヘッダーロゴ画像（BinaryDataとして埋め込み）
 CMakeLists.txt            JUCE取得、VST3ターゲット、ビルド設定
-Otokiris.exe              本家資料として保持。編集・実行依存しない
-OtokirisHelp.pdf          仕様確認用資料
 DESIGN.md                 本設計書
+README.md                 説明書
 ```
 
 ## 4. アーキテクチャ
@@ -72,12 +73,12 @@ UIはJUCE標準のモダン部品を大量に追加せず、現状のカスタ�
 現在の基準値は以下とする。
 
 - FFT order: 12
-- FFTサイズ: 4096
-- 窓関数: Hann
+- FFTサイズ: 4096（ホップサイズ: 1024 / 75% オーバーラップ）
+- 窓関数: Hann（`normalise = false`、75% OLA スケール `2/3`）
 - 表示バンド数: 128
 - 周波数範囲: 20Hz ～ Nyquist
 - 表示周波数分布: 対数
-- 解析入力: ステレオを平均したモノラル信号
+- 解析入力: 左右チャンネル独立（ステレオ処理）
 
 FFTサイズを変更する場合は、`fftOrder`、`fftSize`、FIFO、表示バンド計算、
 レイテンシ、CPU負荷を同時に見直すこと。固定値を一箇所だけ変更してはいけない。
@@ -101,29 +102,28 @@ UIのタイマーはホストの再生を開始・停止してはいけない。
 
 ### 5.4 周波数マスク
 
-抽出矩形の上下を対数周波数へ変換し、ハイパス + ローパスで選択帯域を通す。
+抽出矩形の上下を対数周波数へ変換し、4096点 STFT 複素スペクトル上で各ビンにマスクを適用する。
 
 - `frequencyCentre`: 0～1の対数周波数中心
-- `frequencyWidth`: 0～1の対数周波数幅
+- `frequencyWidth`: 0～1の対数周波数幅（`>= 0.98` で全帯域バイパス）
 - 下限: 20Hzを下回らない
 - 上限: Nyquistを超えない
-- 境界: `maskSoftness`で滑らかさを調整
+- 境界: `maskSoftness`でエルミート（Smoothstep）減衰幅を調整
+- 平滑化: 3タップ周波数平滑化および時間軸のアタック/リリース平滑化を適用
 
-将来的にはIIRの簡易帯域通過から、STFTの複素スペクトルマスクへ移行する。
-耳コピ精度を上げる場合でも、まず音切れ、クリック、過大なレイテンシを防ぐ。
+### 5.5 定位・奥行きマスク
 
-### 5.5 定位マスク
-
-左右の瞬時レベルから簡易panを算出する。
+各周波数ビンの左右複素スペクトル振幅差から定位 `pan`、Mid/Side 振幅比から奥行き `depth` を算出する。
 
 ```text
-pan = (abs(right) - abs(left)) / (abs(left) + abs(right) + epsilon)
+pan = (magR - magL) / (magL + magR + epsilon)
+depth = magSide / (magMid + magSide + epsilon)
 ```
 
-`positionCentre`と`positionWidth`で選択範囲を決める。
-`invertArea`が有効なら範囲外を通す。
-現在の瞬時振幅方式は過渡音や残響に弱いため、将来はFFT各ビンの左右位相差・
-レベル差を使う周波数別定位マスクへ置換する。
+`positionCentre` と `positionWidth`、`depthCentre` と `depthWidth` で選択範囲を決める。
+`positionScale` は表示および操作座標の非線形スケーリング係数として機能する。
+`invertArea` が有効ならマスク値を `1 - mask` に反転し、選択枠内を減衰させて枠外を通す。
+振幅比のみの推定のため、位相反転音や無相関な残響成分では定位推定が不安定になる限界がある。今後の課題として、位相差・相互相関を用いた高精度分離の検討が残されている。
 
 ## 6. パラメータ仕様
 
@@ -230,10 +230,10 @@ C:\Program Files\Common Files\VST3\OtokiriScope.vst3
 
 ### P1: 耳コピ精度
 
-- STFTの複素スペクトルマスクへ移行
-- 周波数別の左右定位推定
-- 位相差を使ったセンター抽出
-- マスクのアタック・リリース平滑化
+- STFTの複素スペクトルマスク（実装済み）
+- 周波数別の左右定位推定（実装済み）
+- マスクのアタック・リリース平滑化（実装済み）
+- 位相差・相互相関を使った高精度センター抽出（今後の課題）
 - 4096 / 8192 FFTの品質モードとCPUモードの切替
 
 ### P2: 使い勝手

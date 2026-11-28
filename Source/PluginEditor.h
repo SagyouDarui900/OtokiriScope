@@ -56,6 +56,10 @@ private:
         float freqWidth = 0.67f;
         float depthCentre = 0.5f;
         float depthWidth = 1.0f;
+        float extAmount = 1.0f;
+        float maskSoftness = 0.15f;
+        float reverbRed = 0.0f;
+        float outputVol = 1.0f;
         bool invert = false;
         bool hasValue = false;
     };

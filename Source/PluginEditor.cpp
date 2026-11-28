@@ -88,14 +88,20 @@ juce::Rectangle<float> OtokirisAudioProcessorEditor::getScopeNormalizedRect (int
     const float fw = freqWParam != nullptr ? freqWParam->load() : 0.67f;
     const float y = 1.0f - fc - fw * 0.5f;
 
-    if (scopeIndex == 1) // Position scope
+    if (scopeIndex == 1) // Position scope (mapped through positionScale warp)
     {
         const auto* cParam = processor.parameters.getRawParameterValue ("positionCentre");
         const auto* wParam = processor.parameters.getRawParameterValue ("positionWidth");
+        const auto* sParam = processor.parameters.getRawParameterValue ("positionScale");
         const float c = cParam != nullptr ? cParam->load() : 0.0f;
         const float w = wParam != nullptr ? wParam->load() : 0.55f;
-        const float x = 0.5f + c * 0.5f - w * 0.5f;
-        return { x, y, w, fw };
+        const float posScale = sParam != nullptr ? sParam->load() : 0.5f;
+
+        const float physL = juce::jlimit (-1.0f, 1.0f, c - w);
+        const float physR = juce::jlimit (-1.0f, 1.0f, c + w);
+        const float visL = (OtokirisAudioProcessor::warpPan (physL, posScale) + 1.0f) * 0.5f;
+        const float visR = (OtokirisAudioProcessor::warpPan (physR, posScale) + 1.0f) * 0.5f;
+        return { visL, y, juce::jmax (0.01f, visR - visL), fw };
     }
     else // Depth scope
     {
@@ -130,14 +136,20 @@ void OtokirisAudioProcessorEditor::updateHeatmapImages()
     {
         // 0 = low freq (bottom), bands-1 = high freq (top)
         const int bandIdx = bands - 1 - y;
+        auto* panRow = panPixels.getLinePointer (y);
+        auto* depthRow = depthPixels.getLinePointer (y);
         for (int x = 0; x < slots; ++x)
         {
             const size_t idx = (size_t) (bandIdx * slots + x);
             const float panVal = juce::jlimit (0.0f, 1.0f, rawPanData[idx] * colourGain);
             const float depthVal = juce::jlimit (0.0f, 1.0f, rawDepthData[idx] * colourGain);
 
-            panPixels.setPixelColour (x, y, gHeatmapLUT.get (panVal));
-            depthPixels.setPixelColour (x, y, gHeatmapLUT.get (depthVal));
+            const auto panCol = gHeatmapLUT.get (panVal);
+            const auto depthCol = gHeatmapLUT.get (depthVal);
+            reinterpret_cast<juce::PixelRGB*> (panRow + x * panPixels.pixelStride)->setARGB (
+                255, panCol.getRed(), panCol.getGreen(), panCol.getBlue());
+            reinterpret_cast<juce::PixelRGB*> (depthRow + x * depthPixels.pixelStride)->setARGB (
+                255, depthCol.getRed(), depthCol.getGreen(), depthCol.getBlue());
         }
     }
 }
@@ -149,9 +161,20 @@ void OtokirisAudioProcessorEditor::timerCallback()
     const auto* noVisualParam = processor.parameters.getRawParameterValue ("noVisual");
     const bool noVisual = noVisualParam != nullptr && noVisualParam->load() > 0.5f;
     if (! noVisual)
+    {
         repaint();
+    }
     else
-        repaint (0, 460, 825, 152); // repaint only control area, skip heatmap
+    {
+        // Repaint status bar + control panel (y=422..612) in actual scaled component coordinates (L4)
+        const auto scale = juce::jmin (getWidth() / 825.0f, getHeight() / 612.0f);
+        const auto offsetX = (getWidth() - 825.0f * scale) * 0.5f;
+        const auto offsetY = (getHeight() - 612.0f * scale) * 0.5f;
+        const auto dirtyBounds = juce::Rectangle<float> (0.0f, 422.0f, 825.0f, 190.0f)
+            .transformedBy (juce::AffineTransform::translation (offsetX, offsetY).scaled (scale, scale))
+            .getSmallestIntegerContainer();
+        repaint (dirtyBounds);
+    }
 }
 
 void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
@@ -211,8 +234,7 @@ void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
 
     // Draw scope screen
     auto drawScopeScreen = [&] (juce::Rectangle<int> area, bool isDepth,
-                                const juce::Image& heatmapImg,
-                                float c, float w, float fc, float fw)
+                                const juce::Image& heatmapImg)
     {
         graphics.setColour (scopeBackground);
         graphics.fillRect (area);
@@ -245,16 +267,13 @@ void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
             graphics.drawHorizontalLine (y, (float) area.getX(), (float) area.getRight());
         }
 
-        // Selection rectangle
-        const auto selRect = isDepth
-            ? juce::Rectangle<int> ((int) (area.getX() + c * area.getWidth() - w * area.getWidth() * 0.5f),
-                                    (int) (area.getY() + (1.0f - fc - fw * 0.5f) * area.getHeight()),
-                                    (int) (w * area.getWidth()),
-                                    (int) (fw * area.getHeight()))
-            : juce::Rectangle<int> ((int) (area.getX() + area.getWidth() * 0.5f + c * area.getWidth() * 0.5f - w * area.getWidth() * 0.5f),
-                                    (int) (area.getY() + (1.0f - fc - fw * 0.5f) * area.getHeight()),
-                                    (int) (w * area.getWidth()),
-                                    (int) (fw * area.getHeight()));
+        // Selection rectangle (derived uniformly from APVTS + positionScale warp)
+        const auto normRect = getScopeNormalizedRect (isDepth ? 2 : 1);
+        const auto selRect = juce::Rectangle<int> (
+            (int) std::round (area.getX() + normRect.getX() * area.getWidth()),
+            (int) std::round (area.getY() + normRect.getY() * area.getHeight()),
+            (int) std::round (normRect.getWidth() * area.getWidth()),
+            (int) std::round (normRect.getHeight() * area.getHeight()));
 
         if (invert)
         {
@@ -324,14 +343,15 @@ void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
                                          : std::array<const char*, 5> { "-1", "-0.5", "0", "0.5", "1" };
         for (int i = 0; i < 5; ++i)
         {
+            const int labelW = 28;
             graphics.drawText (scaleLabels[(size_t) i],
-                               area.getX() + i * (area.getWidth() - 24) / 4 - 4,
-                               area.getBottom() + 1, 32, 12, juce::Justification::centred);
+                               area.getX() + i * (area.getWidth() - labelW) / 4,
+                               area.getBottom() + 1, labelW, 12, juce::Justification::centred);
         }
     };
 
-    drawScopeScreen (leftArea, false, panImage, centre, width, freqCentre, freqWidth);
-    drawScopeScreen (rightArea, true, depthImage, depthCentre, depthWidth, freqCentre, freqWidth);
+    drawScopeScreen (leftArea, false, panImage);
+    drawScopeScreen (rightArea, true, depthImage);
 
     // Control panel (y = 422 onwards)
     graphics.setColour (controlBackground);
@@ -762,58 +782,50 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
     // A/B switch button
     else if (juce::Rectangle<float> (280, 572, 75, 28).contains (point))
     {
-        const auto getVal = [this] (const char* id) -> float
+        auto saveSnapshot = [&] (StateSnapshot& dst)
         {
-            auto* p = processor.parameters.getRawParameterValue (id);
-            return p != nullptr ? p->load() : 0.0f;
+            dst.posCentre    = getParamVal ("positionCentre");
+            dst.posWidth     = getParamVal ("positionWidth");
+            dst.freqCentre   = getParamVal ("frequencyCentre");
+            dst.freqWidth    = getParamVal ("frequencyWidth");
+            dst.depthCentre  = getParamVal ("depthCentre");
+            dst.depthWidth   = getParamVal ("depthWidth");
+            dst.extAmount    = getParamVal ("extractionAmount");
+            dst.maskSoftness = getParamVal ("maskSoftness");
+            dst.reverbRed    = getParamVal ("reverbReduction");
+            dst.outputVol    = getParamVal ("outputVolume");
+            dst.invert       = getParamVal ("invertArea") > 0.5f;
+            dst.hasValue     = true;
+        };
+
+        auto loadSnapshot = [&] (const StateSnapshot& src)
+        {
+            if (! src.hasValue)
+                return;
+            setParameter ("positionCentre",   src.posCentre);
+            setParameter ("positionWidth",    src.posWidth);
+            setParameter ("frequencyCentre",  src.freqCentre);
+            setParameter ("frequencyWidth",   src.freqWidth);
+            setParameter ("depthCentre",      src.depthCentre);
+            setParameter ("depthWidth",       src.depthWidth);
+            setParameter ("extractionAmount", src.extAmount);
+            setParameter ("maskSoftness",     src.maskSoftness);
+            setParameter ("reverbReduction",  src.reverbRed);
+            setParameter ("outputVolume",     src.outputVol);
+            if (auto* p = processor.parameters.getParameter ("invertArea"))
+                p->setValueNotifyingHost (src.invert ? 1.0f : 0.0f);
         };
 
         if (! isSlotB)
         {
-            slotA.posCentre = getVal ("positionCentre");
-            slotA.posWidth = getVal ("positionWidth");
-            slotA.freqCentre = getVal ("frequencyCentre");
-            slotA.freqWidth = getVal ("frequencyWidth");
-            slotA.depthCentre = getVal ("depthCentre");
-            slotA.depthWidth = getVal ("depthWidth");
-            slotA.invert = getVal ("invertArea") > 0.5f;
-            slotA.hasValue = true;
-
-            if (slotB.hasValue)
-            {
-                setParameter ("positionCentre", slotB.posCentre);
-                setParameter ("positionWidth", slotB.posWidth);
-                setParameter ("frequencyCentre", slotB.freqCentre);
-                setParameter ("frequencyWidth", slotB.freqWidth);
-                setParameter ("depthCentre", slotB.depthCentre);
-                setParameter ("depthWidth", slotB.depthWidth);
-                if (auto* p = processor.parameters.getParameter ("invertArea"))
-                    p->setValueNotifyingHost (slotB.invert ? 1.0f : 0.0f);
-            }
+            saveSnapshot (slotA);
+            loadSnapshot (slotB);
             isSlotB = true;
         }
         else
         {
-            slotB.posCentre = getVal ("positionCentre");
-            slotB.posWidth = getVal ("positionWidth");
-            slotB.freqCentre = getVal ("frequencyCentre");
-            slotB.freqWidth = getVal ("frequencyWidth");
-            slotB.depthCentre = getVal ("depthCentre");
-            slotB.depthWidth = getVal ("depthWidth");
-            slotB.invert = getVal ("invertArea") > 0.5f;
-            slotB.hasValue = true;
-
-            if (slotA.hasValue)
-            {
-                setParameter ("positionCentre", slotA.posCentre);
-                setParameter ("positionWidth", slotA.posWidth);
-                setParameter ("frequencyCentre", slotA.freqCentre);
-                setParameter ("frequencyWidth", slotA.freqWidth);
-                setParameter ("depthCentre", slotA.depthCentre);
-                setParameter ("depthWidth", slotA.depthWidth);
-                if (auto* p = processor.parameters.getParameter ("invertArea"))
-                    p->setValueNotifyingHost (slotA.invert ? 1.0f : 0.0f);
-            }
+            saveSnapshot (slotB);
+            loadSnapshot (slotA);
             isSlotB = false;
         }
         repaint();
@@ -886,25 +898,12 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
     const auto frequencyLocked = processor.parameters.getRawParameterValue ("frequencyLock");
     const auto scope = activeScope == 1 ? left : right;
 
-    const auto centreParameter = processor.parameters.getRawParameterValue (
-        activeScope == 1 ? "positionCentre" : "depthCentre");
-    const auto widthParameter = processor.parameters.getRawParameterValue (
-        activeScope == 1 ? "positionWidth" : "depthWidth");
-    const auto frequencyCentreParameter = processor.parameters.getRawParameterValue ("frequencyCentre");
-    const auto frequencyWidthParameter = processor.parameters.getRawParameterValue ("frequencyWidth");
-
-    const auto centre = centreParameter != nullptr ? centreParameter->load() : (activeScope == 1 ? 0.0f : 0.5f);
-    const auto width = widthParameter != nullptr ? widthParameter->load() : 0.5f;
-    const auto freqC = frequencyCentreParameter != nullptr ? frequencyCentreParameter->load() : 0.5f;
-    const auto freqW = frequencyWidthParameter != nullptr ? frequencyWidthParameter->load() : 0.67f;
-
-    const auto current = activeScope == 1
-        ? juce::Rectangle<float> (scope.getCentreX() + centre * scope.getWidth() * 0.5f - width * scope.getWidth() * 0.5f,
-                                  scope.getY() + (1.0f - freqC - freqW * 0.5f) * scope.getHeight(),
-                                  width * scope.getWidth(), freqW * scope.getHeight())
-        : juce::Rectangle<float> (scope.getX() + centre * scope.getWidth() - width * scope.getWidth() * 0.5f,
-                                  scope.getY() + (1.0f - freqC - freqW * 0.5f) * scope.getHeight(),
-                                  width * scope.getWidth(), freqW * scope.getHeight());
+    const auto normCurrent = getScopeNormalizedRect (activeScope);
+    const auto current = juce::Rectangle<float> (
+        scope.getX() + normCurrent.getX() * scope.getWidth(),
+        scope.getY() + normCurrent.getY() * scope.getHeight(),
+        normCurrent.getWidth() * scope.getWidth(),
+        normCurrent.getHeight() * scope.getHeight());
 
     const auto margin = 10.0f;
     dragEdges = (std::abs (point.x - current.getX()) <= margin ? 1 : 0)
@@ -919,7 +918,7 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
 
     draggingPosition = current.expanded (margin, margin).contains (point);
     dragStart = point;
-    dragAreaAtStart = getScopeNormalizedRect (activeScope);
+    dragAreaAtStart = normCurrent;
 
     // Begin automation gesture for all parameters modified by scope dragging
     if (draggingPosition)
@@ -986,25 +985,50 @@ void OtokirisAudioProcessorEditor::mouseDrag (const juce::MouseEvent& event)
     area = area.constrainedWithin (juce::Rectangle<float> (0.0f, 0.0f, 1.0f, 1.0f));
 
     // Magnetic edge snapping for easy boundary / Nyquist selection (skip snapped axis if locked)
+    // Use setLeft/setTop during edge resizing so the opposite edge stays fixed (L1),
+    // and setX/setY when moving the whole rectangle (dragEdges == 0).
     if (! freqLocked)
     {
         if (area.getY() < 0.02f)
-            area.setY (0.0f);
+        {
+            if (dragEdges & 4)
+                area.setTop (0.0f);
+            else
+                area.setY (0.0f);
+        }
         if (area.getBottom() > 0.98f)
             area.setBottom (1.0f);
     }
     if (! posLocked)
     {
         if (area.getX() < 0.02f)
-            area.setX (0.0f);
+        {
+            if (dragEdges & 1)
+                area.setLeft (0.0f);
+            else
+                area.setX (0.0f);
+        }
         if (area.getRight() > 0.98f)
             area.setRight (1.0f);
     }
 
-    const auto centre = activeScope == 1
-        ? juce::jlimit (-1.0f, 1.0f, (area.getCentreX() - 0.5f) * 2.0f)
-        : juce::jlimit (0.0f, 1.0f, area.getCentreX());
-    const auto width = area.getWidth();
+    float centre = 0.0f;
+    float width = area.getWidth();
+    if (activeScope == 1)
+    {
+        const auto* sParam = processor.parameters.getRawParameterValue ("positionScale");
+        const float posScale = sParam != nullptr ? sParam->load() : 0.5f;
+        const float visPanL = area.getX() * 2.0f - 1.0f;
+        const float visPanR = area.getRight() * 2.0f - 1.0f;
+        const float physL = OtokirisAudioProcessor::unwarpPan (visPanL, posScale);
+        const float physR = OtokirisAudioProcessor::unwarpPan (visPanR, posScale);
+        centre = juce::jlimit (-1.0f, 1.0f, (physL + physR) * 0.5f);
+        width  = juce::jlimit (0.05f, 1.0f, (physR - physL) * 0.5f);
+    }
+    else
+    {
+        centre = juce::jlimit (0.0f, 1.0f, area.getCentreX());
+    }
 
     const auto centreId = activeScope == 1 ? "positionCentre" : "depthCentre";
     const auto widthId = activeScope == 1 ? "positionWidth" : "depthWidth";
@@ -1053,13 +1077,24 @@ void OtokirisAudioProcessorEditor::mouseUp (const juce::MouseEvent&)
 
 void OtokirisAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent& event)
 {
-    if (! draggingPosition)
-        mouseDown (event);
+    const auto scale = juce::jmin (getWidth() / 825.0f, getHeight() / 612.0f);
+    const auto point = (event.position - juce::Point<float> ((getWidth() - 825.0f * scale) * 0.5f,
+                                                              (getHeight() - 612.0f * scale) * 0.5f)) / scale;
+    const auto left  = juce::Rectangle<float> (20.0f, 68.0f, 560.0f, 340.0f);
+    const auto right = juce::Rectangle<float> (615.0f, 68.0f, 196.0f, 340.0f);
+
+    const int scopeIdx = left.contains (point) ? 1 : (right.contains (point) ? 2 : 0);
+    if (scopeIdx == 0)
+        return; // Ignore double-clicks on buttons, sliders, and checkboxes (M2)
 
     const auto setParameter = [this] (const char* id, float value)
     {
         if (auto* parameter = processor.parameters.getParameter (id))
+        {
+            parameter->beginChangeGesture();
             parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
+            parameter->endChangeGesture();
+        }
     };
 
     const auto getParamVal = [this] (const char* id) -> float
@@ -1069,7 +1104,7 @@ void OtokirisAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent& eve
         return 0.0f;
     };
 
-    if (activeScope == 1)
+    if (scopeIdx == 1)
     {
         const float curW = getParamVal ("positionWidth");
         const float curC = getParamVal ("positionCentre");
@@ -1098,7 +1133,7 @@ void OtokirisAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent& eve
             hasSavedPosition = false;
         }
     }
-    else if (activeScope == 2)
+    else if (scopeIdx == 2)
     {
         const float curW = getParamVal ("depthWidth");
         const float curC = getParamVal ("depthCentre");

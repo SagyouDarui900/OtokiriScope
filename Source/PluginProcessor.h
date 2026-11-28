@@ -47,9 +47,12 @@ public:
 
     void getHeatmapData (std::array<float, numBands * numSlots>& outPan,
                          std::array<float, numBands * numSlots>& outDepth) const noexcept;
-    float getSpectrumLevel (int index) const noexcept;
     double getAnalysisSampleRate() const noexcept { return analysisSampleRate.load(); }
     bool isHostPlaying() const noexcept { return hostPlaying.load(); }
+
+    // Non-linear pan mapping for visual zoom/scale (positionScale: 0.5 = linear)
+    static float warpPan (float pan, float positionScale) noexcept;
+    static float unwarpPan (float warpedPan, float positionScale) noexcept;
 
     struct PlayheadInfo
     {
@@ -90,7 +93,7 @@ private:
     std::atomic<int> readyGridIndex { 0 };
     mutable std::atomic<int> uiReadingIndex { -1 };
     HeatmapGrid currentAccumulator;
-    std::array<std::atomic<float>, numBands> spectrumLevel {};
+    int silentSampleCount = 0;
 
     struct BinInfo
     {

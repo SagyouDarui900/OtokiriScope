@@ -13,9 +13,6 @@ OtokirisAudioProcessor::OtokirisAudioProcessor()
     outputOlaBuffer[0].resize (olaBufferSize, 0.0f);
     outputOlaBuffer[1].resize (olaBufferSize, 0.0f);
 
-    for (auto& level : spectrumLevel)
-        level.store (0.0f);
-
     updateBinMapping (44100.0);
 }
 
@@ -29,9 +26,23 @@ void OtokirisAudioProcessor::getHeatmapData (std::array<float, numBands * numSlo
     uiReadingIndex.store (-1, std::memory_order_release);
 }
 
-float OtokirisAudioProcessor::getSpectrumLevel (int index) const noexcept
+float OtokirisAudioProcessor::warpPan (float pan, float positionScale) noexcept
 {
-    return index >= 0 && index < numBands ? spectrumLevel[(size_t) index].load (std::memory_order_relaxed) : 0.0f;
+    const float exponent = std::pow (2.0f, (0.5f - positionScale) * 2.5f);
+    if (std::abs (pan) < 1e-6f || std::abs (exponent - 1.0f) < 1e-4f)
+        return pan;
+    const float sign = pan >= 0.0f ? 1.0f : -1.0f;
+    return sign * std::pow (juce::jlimit (0.0f, 1.0f, std::abs (pan)), exponent);
+}
+
+float OtokirisAudioProcessor::unwarpPan (float warpedPan, float positionScale) noexcept
+{
+    const float exponent = std::pow (2.0f, (0.5f - positionScale) * 2.5f);
+    if (std::abs (warpedPan) < 1e-6f || std::abs (exponent - 1.0f) < 1e-4f)
+        return warpedPan;
+    const float invExp = 1.0f / juce::jmax (0.01f, exponent);
+    const float sign = warpedPan >= 0.0f ? 1.0f : -1.0f;
+    return sign * std::pow (juce::jlimit (0.0f, 1.0f, std::abs (warpedPan)), invExp);
 }
 
 OtokirisAudioProcessor::PlayheadInfo OtokirisAudioProcessor::getPlayheadInfo() const noexcept
@@ -129,8 +140,7 @@ void OtokirisAudioProcessor::resetSTFTBuffers()
     currentAccumulator.depth.fill (0.0f);
     smoothedMaskGain.assign ((size_t) (fftSize / 2 + 1), 1.0f);
     rawMask.assign ((size_t) (fftSize / 2 + 1), 1.0f);
-    for (auto& lvl : spectrumLevel)
-        lvl.store (0.0f);
+    silentSampleCount = 0;
 }
 
 void OtokirisAudioProcessor::prepareToPlay (double sampleRate, int)
@@ -147,8 +157,10 @@ void OtokirisAudioProcessor::prepareToPlay (double sampleRate, int)
     updateBinMapping (sr);
     resetSTFTBuffers();
 
+    const auto* gainParam = parameters.getRawParameterValue ("outputVolume");
+    const float initialGain = gainParam != nullptr ? gainParam->load() : 1.0f;
     smoothedOutputGain.reset (sr, 0.02);
-    smoothedOutputGain.setCurrentAndTargetValue (1.0f);
+    smoothedOutputGain.setCurrentAndTargetValue (initialGain);
 
     haveHostPosition = false;
     hostPlaying.store (false);
@@ -191,15 +203,6 @@ inline float smoothMask (float dist, float halfSpan, float softness) noexcept
     const float t = (halfSpan + s - dist) / s;
     return t * t * (3.0f - 2.0f * t);
 }
-
-// Non-linear pan warp based on positionScale (0.5 is linear, >0.5 expands center resolution)
-inline float warpPan (float p, float exponent) noexcept
-{
-    if (std::abs (p) < 1e-6f || std::abs (exponent - 1.0f) < 1e-4f)
-        return p;
-    const float sign = p >= 0.0f ? 1.0f : -1.0f;
-    return sign * std::pow (std::abs (p), exponent);
-}
 }
 
 void OtokirisAudioProcessor::processSTFTFrame()
@@ -238,8 +241,6 @@ void OtokirisAudioProcessor::processSTFTFrame()
     const float panCentre = panCentreParam != nullptr ? panCentreParam->load() : 0.0f;
     const float panWidth = panWidthParam != nullptr ? panWidthParam->load() : 0.55f;
     const float panScale = panScaleParam != nullptr ? panScaleParam->load() : 0.5f;
-    // panScale in [0, 1]. 0.5 is linear. >0.5 expands center resolution, <0.5 expands edge resolution
-    const float panExponent = std::pow (2.0f, (0.5f - panScale) * 2.5f);
     const float depthCentre = depthCentreParam != nullptr ? depthCentreParam->load() : 0.5f;
     const float depthWidth = depthWidthParam != nullptr ? depthWidthParam->load() : 1.0f;
     const float extAmount = extAmountParam != nullptr ? extAmountParam->load() : 1.0f;
@@ -259,8 +260,6 @@ void OtokirisAudioProcessor::processSTFTFrame()
             v *= 0.60f;
     }
 
-    std::array<float, numBands> currentBandEnergy {};
-
     const int numBins = fftSize / 2 + 1;
     for (int k = 0; k < numBins; ++k)
     {
@@ -273,9 +272,8 @@ void OtokirisAudioProcessor::processSTFTFrame()
         const float magR = fastHypot (realR, imagR);
         const float sumMag = magL + magR + 1e-6f;
 
-        // Pan estimation: -1 (Left) to +1 (Right)
+        // Pan estimation: -1 (Left) to +1 (Right) in linear physical pan space
         const float rawPan = (magR - magL) / sumMag;
-        const float pan = warpPan (rawPan, panExponent);
 
         // Depth / Diffuseness estimation from Mid/Side components
         const float realMid = (realL + realR) * 0.5f;
@@ -294,9 +292,9 @@ void OtokirisAudioProcessor::processSTFTFrame()
         if (updateHeatmap)
         {
             const float visualMag = juce::jlimit (0.0f, 1.0f, std::log1pf (avgMag * 15.0f) / 4.5f);
-            currentBandEnergy[(size_t) band] = juce::jmax (currentBandEnergy[(size_t) band], visualMag);
+            const float visualPan = warpPan (rawPan, panScale);
 
-            const int panSlot = juce::jlimit (0, numSlots - 1, (int) std::round ((pan + 1.0f) * 0.5f * (numSlots - 1)));
+            const int panSlot = juce::jlimit (0, numSlots - 1, (int) std::round ((visualPan + 1.0f) * 0.5f * (numSlots - 1)));
             const int depthSlot = juce::jlimit (0, numSlots - 1, (int) std::round (depth * (numSlots - 1)));
             const size_t panIdx = (size_t) (band * numSlots + panSlot);
             const size_t depthIdx = (size_t) (band * numSlots + depthSlot);
@@ -312,8 +310,8 @@ void OtokirisAudioProcessor::processSTFTFrame()
         const float freqMask = (freqWidth >= 0.98f) ? 1.0f
                                                      : smoothMask (freqDist, freqWidth * 0.5f, maskSoftness);
 
-        // Pan mask: pan is in [-1, +1] (total span = 2.0), so normalized width [0..1] represents half-span [0..1]
-        const float panDist = std::abs (pan - panCentre);
+        // Pan mask operates in linear physical pan space [-1, +1] matching parameter values
+        const float panDist = std::abs (rawPan - panCentre);
         const float panHalfSpan = panWidth * 1.0f;
         // When panWidth >= 0.98, full pan pass (avoids edge attenuation at max width)
         const float panMask = (panWidth >= 0.98f) ? 1.0f
@@ -362,12 +360,9 @@ void OtokirisAudioProcessor::processSTFTFrame()
         rightFFTData[(size_t) (2 * k + 1)] *= binGain;
     }
 
-    // Update spectrumLevel array for single-band meter access and swap heatmap
+    // Swap heatmap buffer
     if (updateHeatmap)
     {
-        for (size_t b = 0; b < numBands; ++b)
-            spectrumLevel[b].store (currentBandEnergy[b], std::memory_order_relaxed);
-
         // Triple-buffering: select a buffer that is neither currently ready nor being read by GUI
         const int currentReady = readyGridIndex.load (std::memory_order_relaxed);
         const int readingIdx = uiReadingIndex.load (std::memory_order_relaxed);
@@ -449,22 +444,55 @@ void OtokirisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         }
     }
 
-    const int numChannels = buffer.getNumChannels();
-    const auto* leftIn = buffer.getReadPointer (0);
-    const auto* rightIn = numChannels > 1 ? buffer.getReadPointer (1) : leftIn;
+    const int numTotalIn = juce::jmin (buffer.getNumChannels(), getTotalNumInputChannels());
+    const int numTotalOut = juce::jmin (buffer.getNumChannels(), getTotalNumOutputChannels());
+    if (numTotalOut <= 0)
+        return;
+
+    const auto* leftIn = numTotalIn > 0 ? buffer.getReadPointer (0) : nullptr;
+    const auto* rightIn = numTotalIn > 1 ? buffer.getReadPointer (1) : leftIn;
 
     auto* leftOut = buffer.getWritePointer (0);
-    auto* rightOut = numChannels > 1 ? buffer.getWritePointer (1) : nullptr;
+    auto* rightOut = numTotalOut > 1 ? buffer.getWritePointer (1) : nullptr;
 
     const auto* gainParam = parameters.getRawParameterValue ("outputVolume");
     const float outputGain = gainParam != nullptr ? gainParam->load() : 1.0f;
     smoothedOutputGain.setTargetValue (outputGain);
 
+    // Check input activity to skip STFT processing during prolonged silence (L7)
+    bool blockHasSignal = false;
+    if (leftIn != nullptr)
+    {
+        for (int s = 0; s < numSamples; ++s)
+        {
+            if (std::abs (leftIn[s]) > 1e-7f || (rightIn != nullptr && std::abs (rightIn[s]) > 1e-7f))
+            {
+                blockHasSignal = true;
+                break;
+            }
+        }
+    }
+
+    if (blockHasSignal)
+    {
+        silentSampleCount = 0;
+    }
+    else
+    {
+        silentSampleCount = juce::jmin (olaBufferSize, silentSampleCount + numSamples);
+        if (silentSampleCount >= olaBufferSize)
+        {
+            smoothedOutputGain.skip (numSamples);
+            buffer.clear();
+            return;
+        }
+    }
+
     for (int s = 0; s < numSamples; ++s)
     {
         // Push incoming samples to input circular FIFO
-        inputFifo[0][(size_t) fifoWritePos] = leftIn[s];
-        inputFifo[1][(size_t) fifoWritePos] = rightIn[s];
+        inputFifo[0][(size_t) fifoWritePos] = leftIn != nullptr ? leftIn[s] : 0.0f;
+        inputFifo[1][(size_t) fifoWritePos] = rightIn != nullptr ? rightIn[s] : 0.0f;
         fifoWritePos = (fifoWritePos + 1) % fftSize;
 
         if (++samplesSinceLastHop >= hopSize)
