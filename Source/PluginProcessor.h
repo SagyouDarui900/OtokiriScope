@@ -88,10 +88,11 @@ private:
     int olaReadPos = 0;
     int samplesSinceLastHop = 0;
 
-    // Triple buffer for lock-free, race-free heatmap data sharing between audio and UI threads
+    // Lock-free 3-slot triple buffer for race-free heatmap sharing (audio producer -> message-thread consumer)
     std::array<HeatmapGrid, 3> heatmapGrids;
-    std::atomic<int> readyGridIndex { 0 };
-    mutable std::atomic<int> uiReadingIndex { -1 };
+    mutable std::atomic<int> middleGridState { 0 }; // bits 0..1: middle slot index, bit 2 (0x4): new frame ready
+    int writeGridIndex { 1 };
+    mutable int readGridIndex { 2 };
     HeatmapGrid currentAccumulator;
     int silentSampleCount = 0;
 

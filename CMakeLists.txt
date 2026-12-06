@@ -34,6 +34,9 @@ juce_add_plugin(OtokiriScope
 juce_add_binary_data(OtokiriScopeResources
     SOURCES
         Resources/logo.png
+        Resources/Fonts/EncodeSansExpanded-Black.ttf
+        Resources/Fonts/ChakraPetch-SemiBold.ttf
+        Resources/Fonts/RocknRollOne-Regular.ttf
 )
 
 juce_generate_juce_header(OtokiriScope)
@@ -43,6 +46,7 @@ target_sources(OtokiriScope PRIVATE
     Source/PluginProcessor.h
     Source/PluginEditor.cpp
     Source/PluginEditor.h
+    Source/ui/OtokiriTheme.h
 )
 
 target_compile_definitions(OtokiriScope

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PluginProcessor.h"
+#include "ui/OtokiriTheme.h"
 
 class OtokirisAudioProcessorEditor final : public juce::AudioProcessorEditor,
                                             private juce::Timer
@@ -20,8 +21,18 @@ public:
 private:
     OtokirisAudioProcessor& processor;
 
-    juce::Image panImage { juce::Image::RGB, OtokirisAudioProcessor::numSlots, OtokirisAudioProcessor::numBands, true };
-    juce::Image depthImage { juce::Image::RGB, OtokirisAudioProcessor::numSlots, OtokirisAudioProcessor::numBands, true };
+    juce::Image panImage { juce::Image::ARGB, OtokirisAudioProcessor::numSlots, OtokirisAudioProcessor::numBands, true };
+    juce::Image depthImage { juce::Image::ARGB, OtokirisAudioProcessor::numSlots, OtokirisAudioProcessor::numBands, true };
+
+    otokiri::ThemeFonts themeFonts;
+    bool isDarkTheme = true;
+    bool isCyanTheme = true;
+    otokiri::ThemeId getCurrentThemeId() const noexcept
+    {
+        if (isDarkTheme)
+            return isCyanTheme ? otokiri::ThemeId::DarkCyan : otokiri::ThemeId::DarkOrange;
+        return isCyanTheme ? otokiri::ThemeId::LightCyan : otokiri::ThemeId::LightOrange;
+    }
 
     std::array<float, OtokirisAudioProcessor::numBands * OtokirisAudioProcessor::numSlots> rawPanData {};
     std::array<float, OtokirisAudioProcessor::numBands * OtokirisAudioProcessor::numSlots> rawDepthData {};
@@ -38,6 +49,13 @@ private:
     float savedDepthWidth = 1.0f;
     float savedDepthFreqCentre = 0.5f;
     float savedDepthFreqWidth = 0.67f;
+
+    float savedBtnPosCentre = 0.0f;
+    float savedBtnPosWidth = 0.55f;
+    float savedBtnFreqCentre = 0.5f;
+    float savedBtnFreqWidth = 0.67f;
+    float savedBtnDepthCentre = 0.5f;
+    float savedBtnDepthWidth = 1.0f;
 
     juce::Point<float> dragStart;
     juce::Rectangle<float> dragAreaAtStart;

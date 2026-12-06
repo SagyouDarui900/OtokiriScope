@@ -19,11 +19,13 @@ OtokirisAudioProcessor::OtokirisAudioProcessor()
 void OtokirisAudioProcessor::getHeatmapData (std::array<float, numBands * numSlots>& outPan,
                                              std::array<float, numBands * numSlots>& outDepth) const noexcept
 {
-    const int idx = readyGridIndex.load (std::memory_order_acquire);
-    uiReadingIndex.store (idx, std::memory_order_release);
-    outPan = heatmapGrids[(size_t) idx].pan;
-    outDepth = heatmapGrids[(size_t) idx].depth;
-    uiReadingIndex.store (-1, std::memory_order_release);
+    if ((middleGridState.load (std::memory_order_acquire) & 0x4) != 0)
+    {
+        const int prev = middleGridState.exchange (readGridIndex, std::memory_order_acq_rel);
+        readGridIndex = prev & 0x3;
+    }
+    outPan = heatmapGrids[(size_t) readGridIndex].pan;
+    outDepth = heatmapGrids[(size_t) readGridIndex].depth;
 }
 
 float OtokirisAudioProcessor::warpPan (float pan, float positionScale) noexcept
@@ -131,13 +133,12 @@ void OtokirisAudioProcessor::resetSTFTBuffers()
     leftFFTData.fill (0.0f);
     rightFFTData.fill (0.0f);
 
-    for (auto& grid : heatmapGrids)
-    {
-        grid.pan.fill (0.0f);
-        grid.depth.fill (0.0f);
-    }
     currentAccumulator.pan.fill (0.0f);
     currentAccumulator.depth.fill (0.0f);
+    heatmapGrids[(size_t) writeGridIndex].pan.fill (0.0f);
+    heatmapGrids[(size_t) writeGridIndex].depth.fill (0.0f);
+    const int prev = middleGridState.exchange (writeGridIndex | 0x4, std::memory_order_acq_rel);
+    writeGridIndex = prev & 0x3;
     smoothedMaskGain.assign ((size_t) (fftSize / 2 + 1), 1.0f);
     rawMask.assign ((size_t) (fftSize / 2 + 1), 1.0f);
     silentSampleCount = 0;
@@ -328,13 +329,13 @@ void OtokirisAudioProcessor::processSTFTFrame()
             depthMask = 1.0f + blend * (activeMask - 1.0f);
         }
 
-        // Reverb reduction suppresses high-depth (ambient/diffuse) components
-        if (reverbRed > 0.0f)
-            depthMask *= juce::jmax (0.0f, 1.0f - reverbRed * 0.6f * depth);
-
         float mask = freqMask * panMask * depthMask;
         if (invert)
             mask = 1.0f - mask;
+
+        // Reverb reduction suppresses high-depth (ambient/diffuse) components regardless of invert mode
+        if (reverbRed > 0.0f)
+            mask *= juce::jmax (0.0f, 1.0f - reverbRed * 0.6f * depth);
 
         rawMask[(size_t) k] = mask;
     }
@@ -360,23 +361,12 @@ void OtokirisAudioProcessor::processSTFTFrame()
         rightFFTData[(size_t) (2 * k + 1)] *= binGain;
     }
 
-    // Swap heatmap buffer
+    // Swap heatmap buffer (lock-free triple-buffer handoff to UI thread)
     if (updateHeatmap)
     {
-        // Triple-buffering: select a buffer that is neither currently ready nor being read by GUI
-        const int currentReady = readyGridIndex.load (std::memory_order_relaxed);
-        const int readingIdx = uiReadingIndex.load (std::memory_order_relaxed);
-        int nextIdx = 0;
-        for (int i = 0; i < 3; ++i)
-        {
-            if (i != currentReady && i != readingIdx)
-            {
-                nextIdx = i;
-                break;
-            }
-        }
-        heatmapGrids[(size_t) nextIdx] = currentAccumulator;
-        readyGridIndex.store (nextIdx, std::memory_order_release);
+        heatmapGrids[(size_t) writeGridIndex] = currentAccumulator;
+        const int prev = middleGridState.exchange (writeGridIndex | 0x4, std::memory_order_acq_rel);
+        writeGridIndex = prev & 0x3;
     }
 
     // Inverse STFT

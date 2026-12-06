@@ -2,62 +2,53 @@
 
 namespace
 {
-const auto background = juce::Colour (0xff2f2f2f);
-const auto controlBackground = juce::Colour (0xff3d3d3d);
-const auto statusBarBackground = juce::Colour (0xff262626);
-const auto lightText = juce::Colour (0xffeeeeee);
-const auto mutedText = juce::Colour (0xffaaaaaa);
-const auto scopeBackground = juce::Colour (0xff152228);
-const auto gridColour = juce::Colour (0xff24d28a);
-const auto areaColour = juce::Colour (0xffff0080);
-const auto areaFill = juce::Colour (0xff00005d);
-
 juce::String text (const char* utf8) { return juce::String::fromUTF8 (utf8); }
 
 struct HeatmapLUT
 {
-    std::array<juce::Colour, 256> table;
+    std::array<juce::PixelARGB, 256> table;
     HeatmapLUT()
     {
         for (int i = 0; i < 256; ++i)
-            table[(size_t) i] = calculateColour (i / 255.0f);
+        {
+            const auto c = calculateColour (i / 255.0f);
+            juce::PixelARGB px;
+            px.setARGB (c.getAlpha(), c.getRed(), c.getGreen(), c.getBlue());
+            px.premultiply();
+            table[(size_t) i] = px;
+        }
     }
     static juce::Colour calculateColour (float v)
     {
-        // High-contrast noise floor gate: completely eliminates blurry background fog
+        // Transparent below noise floor so any theme scopeBg shows through cleanly
         if (v <= 0.04f)
-            return scopeBackground;
+            return juce::Colours::transparentBlack;
 
         const float norm = juce::jlimit (0.0f, 1.0f, (v - 0.04f) / 0.96f);
-        // Perceptual gamma shaping for maximum punch and crispness
         const float shaped = std::pow (norm, 0.72f);
 
         if (shaped < 0.22f)
         {
-            // Low harmonics: subtle deep cyan
             const float t = shaped / 0.22f;
-            return scopeBackground.interpolatedWith (juce::Colour (0xff00c8b0), t * 0.85f);
+            return juce::Colour (0xff00c8b0).withAlpha (0.20f + 0.65f * t);
         }
         else if (shaped < 0.50f)
         {
-            // Body: bright cyan/green to luminous yellow
             const float t = (shaped - 0.22f) / 0.28f;
             return juce::Colour (0xff00c8b0).interpolatedWith (juce::Colour (0xffffff00), t);
         }
         else if (shaped < 0.80f)
         {
-            // Strong: luminous yellow to intense hot orange-red
             const float t = (shaped - 0.50f) / 0.30f;
             return juce::Colour (0xffffff00).interpolatedWith (juce::Colour (0xffff2200), t);
         }
         else
         {
-            // Peaks & fundamentals: fiery red to blazing pure white
             const float t = (shaped - 0.80f) / 0.20f;
             return juce::Colour (0xffff2200).interpolatedWith (juce::Colours::white, t);
         }
     }
-    inline juce::Colour get (float v) const noexcept
+    inline juce::PixelARGB get (float v) const noexcept
     {
         const int idx = juce::jlimit (0, 255, (int) (v * 255.0f));
         return table[(size_t) idx];
@@ -144,12 +135,8 @@ void OtokirisAudioProcessorEditor::updateHeatmapImages()
             const float panVal = juce::jlimit (0.0f, 1.0f, rawPanData[idx] * colourGain);
             const float depthVal = juce::jlimit (0.0f, 1.0f, rawDepthData[idx] * colourGain);
 
-            const auto panCol = gHeatmapLUT.get (panVal);
-            const auto depthCol = gHeatmapLUT.get (depthVal);
-            reinterpret_cast<juce::PixelRGB*> (panRow + x * panPixels.pixelStride)->setARGB (
-                255, panCol.getRed(), panCol.getGreen(), panCol.getBlue());
-            reinterpret_cast<juce::PixelRGB*> (depthRow + x * depthPixels.pixelStride)->setARGB (
-                255, depthCol.getRed(), depthCol.getGreen(), depthCol.getBlue());
+            *reinterpret_cast<juce::PixelARGB*> (panRow + x * panPixels.pixelStride) = gHeatmapLUT.get (panVal);
+            *reinterpret_cast<juce::PixelARGB*> (depthRow + x * depthPixels.pixelStride) = gHeatmapLUT.get (depthVal);
         }
     }
 }
@@ -185,29 +172,136 @@ void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
     const auto offsetX = (getWidth() - designWidth * scale) * 0.5f;
     const auto offsetY = (getHeight() - designHeight * scale) * 0.5f;
 
-    graphics.fillAll (background);
+    const auto pal = otokiri::getPalette (getCurrentThemeId());
+
+    graphics.fillAll (pal.baseBg);
     graphics.addTransform (juce::AffineTransform::translation (offsetX, offsetY).scaled (scale, scale));
-    graphics.setColour (background);
+    graphics.setColour (pal.baseBg);
     graphics.fillRect (0, 0, (int) designWidth, (int) designHeight);
 
-    // Header titles / logo
-    const auto logoImage = juce::ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
-    if (! logoImage.isNull())
+    // Top-right Y2K 45-degree circuit lines & mini hexagon accent
     {
-        graphics.drawImageWithin (logoImage, 20, 8, 180, 22,
-                                  juce::RectanglePlacement (juce::RectanglePlacement::xLeft | juce::RectanglePlacement::yMid));
-    }
-    else
-    {
-        graphics.setColour (juce::Colour (0xbbffffff));
-        graphics.setFont (14.0f);
-        graphics.drawText ("OtokiriScope", 20, 10, 200, 18, juce::Justification::left);
+        juce::Path decorPath;
+        for (int k = 0; k < 2; ++k)
+        {
+            const float off = static_cast<float> (k) * 4.0f;
+            decorPath.startNewSubPath (480.0f, 10.0f + off);
+            decorPath.lineTo (562.0f - off, 10.0f + off);
+            decorPath.lineTo (578.0f - off, 26.0f + off);
+            decorPath.lineTo (670.0f, 26.0f + off);
+        }
+        graphics.setColour (pal.subDecor);
+        graphics.strokePath (decorPath, juce::PathStrokeType (1.4f));
+
+        juce::Path hexPath;
+        otokiri::addHexagonToPath (hexPath, 597.0f, 16.0f, 8.5f);
+        graphics.setColour (pal.mainAccent);
+        graphics.strokePath (hexPath, juce::PathStrokeType (1.5f));
     }
 
-    graphics.setColour (lightText);
-    graphics.setFont (17.0f);
-    graphics.drawText (text (u8"定位"), 20, 34, 560, 22, juce::Justification::centred);
-    graphics.drawText (text (u8"奥行き"), 615, 34, 196, 22, juce::Justification::centred);
+    // Header logo inside solid headerBandBg capsule plate (keeps cyan logo legible in Light themes)
+    {
+        const auto logoPlate = juce::Rectangle<float> (20.0f, 4.0f, 190.0f, 26.0f);
+        graphics.setColour (pal.headerBandBg);
+        graphics.fillRoundedRectangle (logoPlate, 13.0f);
+        graphics.setColour (pal.textMain);
+        graphics.drawRoundedRectangle (logoPlate, 13.0f, 1.5f);
+
+        const auto logoImage = juce::ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
+        if (! logoImage.isNull())
+        {
+            graphics.drawImageWithin (logoImage, 28, 6, 174, 22,
+                                      juce::RectanglePlacement (juce::RectanglePlacement::centred));
+        }
+        else
+        {
+            graphics.setColour (pal.textInverted);
+            graphics.setFont (themeFonts.getHeavyFontOptions (14.0f));
+            graphics.drawText ("OtokiriScope", logoPlate.toNearestInt(), juce::Justification::centred);
+        }
+    }
+
+    // Micro spec graphic line next to logo
+    {
+        const auto specRect = juce::Rectangle<float> (218.0f, 6.0f, 252.0f, 22.0f);
+        graphics.setColour (pal.panelBg);
+        graphics.fillRoundedRectangle (specRect, 11.0f);
+        graphics.setColour (pal.subDecor);
+        graphics.drawRoundedRectangle (specRect, 11.0f, 1.3f);
+        graphics.setColour (pal.textMain);
+        graphics.setFont (themeFonts.getNumericFontOptions (12.0f));
+        graphics.drawFittedText ("4096-PT STFT // 75% OLA // VST3",
+                                 specRect.reduced (6.0f, 0.0f).toNearestInt(),
+                                 juce::Justification::centred, 1, 0.92f);
+    }
+
+    enum class CapFont { Numeric, Heavy, Japanese };
+
+    // Capsule button helper (SD-Verb Y2K style: 1.5px solid border, pill corners)
+    const auto drawCapsuleButton = [&] (juce::Rectangle<float> bounds, const juce::String& btnText,
+                                        bool active, bool disabled = false,
+                                        CapFont fontKind = CapFont::Numeric, float explicitFontSize = 13.5f)
+    {
+        const float corner = bounds.getHeight() * 0.5f;
+        if (disabled)
+        {
+            graphics.setColour (pal.panelBg);
+            graphics.fillRoundedRectangle (bounds, corner);
+            graphics.setColour (pal.subDecor);
+            graphics.drawRoundedRectangle (bounds, corner, 1.2f);
+            graphics.setColour (pal.textMain.withAlpha (0.45f));
+        }
+        else if (active)
+        {
+            graphics.setColour (pal.mainAccent);
+            graphics.fillRoundedRectangle (bounds, corner);
+            graphics.setColour (pal.mainAccent);
+            graphics.drawRoundedRectangle (bounds, corner, 1.5f);
+            graphics.setColour (pal.textInverted);
+        }
+        else
+        {
+            graphics.setColour (pal.baseBg);
+            graphics.fillRoundedRectangle (bounds, corner);
+            graphics.setColour (pal.mainAccent);
+            graphics.drawRoundedRectangle (bounds, corner, 1.5f);
+            graphics.setColour (pal.textMain);
+        }
+
+        const auto fOpt = fontKind == CapFont::Heavy    ? themeFonts.getHeavyFontOptions (explicitFontSize)
+                        : fontKind == CapFont::Japanese ? themeFonts.getJapaneseFontOptions (explicitFontSize)
+                                                        : themeFonts.getNumericFontOptions (explicitFontSize);
+        graphics.setFont (fOpt);
+        graphics.drawFittedText (btnText, bounds.reduced (5.0f, 0.0f).toNearestInt(),
+                                 juce::Justification::centred, 1, 0.88f);
+    };
+
+    // Theme toggle buttons at top-right (matching SD-Verb)
+    drawCapsuleButton ({ 678.0f, 5.0f, 64.0f, 24.0f }, isDarkTheme ? "DARK" : "LIGHT", false, false, CapFont::Heavy, 12.0f);
+    drawCapsuleButton ({ 748.0f, 5.0f, 65.0f, 24.0f }, isCyanTheme ? "CYAN" : "ORANGE", true, false, CapFont::Heavy, 12.0f);
+
+    // Scope section capsule header badges (y = 36, height = 24)
+    drawCapsuleButton ({  20.0f, 36.0f, 200.0f, 24.0f }, text (u8"定位 / PANNING"), true, false, CapFont::Japanese, 14.0f);
+    drawCapsuleButton ({ 615.0f, 36.0f, 196.0f, 24.0f }, text (u8"奥行き / DEPTH"), true, false, CapFont::Japanese, 14.0f);
+
+    // 4 dot rings + subtle Y2K accent rule across PANNING header gap
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            const float cx = 232.0f + static_cast<float> (i) * 12.0f;
+            const float cy = 48.0f;
+            graphics.setColour (pal.mainAccent);
+            if (i == 0)
+                graphics.fillEllipse (cx - 3.5f, cy - 3.5f, 7.0f, 7.0f);
+            else
+                graphics.drawEllipse (cx - 3.5f, cy - 3.5f, 7.0f, 7.0f, 1.5f);
+        }
+        graphics.setColour (pal.subDecor);
+        graphics.drawHorizontalLine (48, 280.0f, 444.0f);
+        graphics.setColour (pal.textMain.withAlpha (0.7f));
+        graphics.setFont (themeFonts.getNumericFontOptions (11.5f));
+        graphics.drawText ("L - C - R // STFT SPECTRUM", 448, 40, 132, 16, juce::Justification::right);
+    }
 
     const auto leftArea = juce::Rectangle<int> (20, 68, 560, 340);
     const auto rightArea = juce::Rectangle<int> (615, 68, 196, 340);
@@ -236,22 +330,20 @@ void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
     auto drawScopeScreen = [&] (juce::Rectangle<int> area, bool isDepth,
                                 const juce::Image& heatmapImg)
     {
-        graphics.setColour (scopeBackground);
+        graphics.setColour (pal.scopeBg);
         graphics.fillRect (area);
 
         if (! noVisual)
             graphics.drawImage (heatmapImg, area.toFloat(), juce::RectanglePlacement::stretchToFit);
 
         // Grid lines
-        graphics.setColour (gridColour);
-        graphics.drawRect (area, 1);
-        graphics.setColour (juce::Colour (0xff16785d));
+        graphics.setColour (pal.gridMinor);
         for (const auto fraction : { 0.125f, 0.25f, 0.375f, 0.625f, 0.75f, 0.875f })
             graphics.drawVerticalLine ((int) std::round (area.getX() + area.getWidth() * fraction),
                                        (float) area.getY(), (float) area.getBottom());
 
-        graphics.setColour (juce::Colour (0xff35cfa0));
-        for (const auto fraction : { 0.0f, 0.50f, 1.0f })
+        graphics.setColour (pal.gridMajor);
+        for (const auto fraction : { 0.50f })
             graphics.drawVerticalLine ((int) std::round (area.getX() + area.getWidth() * fraction),
                                        (float) area.getY(), (float) area.getBottom());
 
@@ -262,83 +354,91 @@ void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
                 continue;
             const auto fraction = std::log (freq / 20.0) / std::log (nyquist / 20.0);
             const auto y = (int) std::round (area.getBottom() - fraction * area.getHeight());
-            graphics.setColour (freq == 1000.0 || freq == 10000.0 ? juce::Colour (0xff35cfa0)
-                                                                 : juce::Colour (0xff16785d));
+            graphics.setColour (freq == 1000.0 || freq == 10000.0 ? pal.gridMajor : pal.gridMinor);
             graphics.drawHorizontalLine (y, (float) area.getX(), (float) area.getRight());
         }
 
-        // Selection rectangle (derived uniformly from APVTS + positionScale warp)
-        const auto normRect = getScopeNormalizedRect (isDepth ? 2 : 1);
-        const auto selRect = juce::Rectangle<int> (
-            (int) std::round (area.getX() + normRect.getX() * area.getWidth()),
-            (int) std::round (area.getY() + normRect.getY() * area.getHeight()),
-            (int) std::round (normRect.getWidth() * area.getWidth()),
-            (int) std::round (normRect.getHeight() * area.getHeight()));
+        // Crisp 1.5px solid outer border
+        graphics.setColour (pal.textMain);
+        graphics.drawRect (area.toFloat(), 1.5f);
 
-        if (invert)
+        // Clip selection rectangle, labels, and watermarks strictly inside scope area
         {
-            // Inverted (Cut/Mute) mode: bright red border and reddish overlay indicating suppressed region
-            const auto cutFill = juce::Colour (0x55ff2222);
-            const auto cutBorder = juce::Colour (0xffff3333);
-            graphics.setColour (cutFill);
-            graphics.fillRect (selRect);
-            graphics.setColour (cutBorder);
-            graphics.drawRect (selRect, 2);
+            juce::Graphics::ScopedSaveState scopeClipState (graphics);
+            graphics.reduceClipRegion (area);
 
-            // Draw "消去" badge at top-left of selection rectangle if there's enough space
-            if (selRect.getWidth() >= 36 && selRect.getHeight() >= 16)
+            // Selection rectangle (derived uniformly from APVTS + positionScale warp)
+            const auto normRect = getScopeNormalizedRect (isDepth ? 2 : 1);
+            const auto selRect = juce::Rectangle<int> (
+                (int) std::round (area.getX() + normRect.getX() * area.getWidth()),
+                (int) std::round (area.getY() + normRect.getY() * area.getHeight()),
+                (int) std::round (normRect.getWidth() * area.getWidth()),
+                (int) std::round (normRect.getHeight() * area.getHeight()));
+
+            if (invert)
             {
-                const auto badgeRect = juce::Rectangle<int> (selRect.getX() + 2, selRect.getY() + 2, 38, 15);
+                const auto cutFill = juce::Colour (0x55ff2222);
+                const auto cutBorder = juce::Colour (0xffff3333);
+                graphics.setColour (cutFill);
+                graphics.fillRect (selRect);
                 graphics.setColour (cutBorder);
-                graphics.fillRect (badgeRect);
-                graphics.setColour (juce::Colours::white);
-                graphics.setFont (11.0f);
-                graphics.drawText (text (u8"消去"), badgeRect, juce::Justification::centred);
+                graphics.drawRect (selRect, 2);
+
+                if (selRect.getWidth() >= 36 && selRect.getHeight() >= 16)
+                {
+                    const auto badgeRect = juce::Rectangle<float> ((float) selRect.getX() + 3.0f, (float) selRect.getY() + 3.0f, 40.0f, 16.0f);
+                    graphics.setColour (cutBorder);
+                    graphics.fillRoundedRectangle (badgeRect, 8.0f);
+                    graphics.setColour (juce::Colours::white);
+                    graphics.setFont (themeFonts.getJapaneseFontOptions (11.5f));
+                    graphics.drawText (text (u8"消去"), badgeRect.toNearestInt(), juce::Justification::centred);
+                }
+
+                graphics.setColour (juce::Colour (0xeeff4444));
+                graphics.setFont (themeFonts.getJapaneseFontOptions (12.0f));
+                graphics.drawText (text (u8"【反転: 枠内消去】"), area.getRight() - 135, area.getY() + 4, 130, 16,
+                                   juce::Justification::right);
+            }
+            else
+            {
+                graphics.setColour (pal.selectionFill);
+                graphics.fillRect (selRect);
+                graphics.setColour (pal.selectionBorder);
+                graphics.drawRect (selRect, 2);
             }
 
-            // Top-right indicator inside scope screen
-            graphics.setColour (juce::Colour (0xeeff3333));
-            graphics.setFont (12.0f);
-            graphics.drawText (text (u8"【反転: 枠内消去】"), area.getRight() - 130, area.getY() + 4, 125, 16,
+            // Frequency labels inside screen
+            graphics.setFont (themeFonts.getNumericFontOptions (11.5f));
+            const auto labelX = area.getX() + 5;
+            for (const auto item : { std::pair<double, const char*> { 20000.0, "20k" },
+                                     { 10000.0, "10k" }, { 5000.0, "5k" },
+                                     { 1000.0, "1k" }, { 100.0, "100" } })
+            {
+                if (item.first > nyquist)
+                    continue;
+                const auto fraction = std::log (item.first / 20.0) / std::log (nyquist / 20.0);
+                const auto y = (int) std::round (area.getBottom() - fraction * area.getHeight());
+                const auto lblRect = juce::Rectangle<float> ((float) labelX - 2.0f, (float) y - 8.5f, 34.0f, 16.0f);
+                graphics.setColour (pal.scopeBg);
+                graphics.fillRoundedRectangle (lblRect, 4.0f);
+                graphics.setColour (pal.gridMinor);
+                graphics.drawRoundedRectangle (lblRect, 4.0f, 1.0f);
+                graphics.setColour (juce::Colours::white);
+                graphics.drawText (item.second, labelX, y - 8, 30, 15, juce::Justification::centred);
+            }
+
+            // Watermark labels L/R or F/B
+            graphics.setColour (pal.mainAccent.withAlpha (0.35f));
+            graphics.setFont (themeFonts.getHeavyFontOptions (26.0f));
+            graphics.drawText (isDepth ? "F" : "L", area.getX() + 6, area.getBottom() - 40, 40, 36,
+                               juce::Justification::left);
+            graphics.drawText (isDepth ? "B" : "R", area.getRight() - 46, area.getBottom() - 40, 40, 36,
                                juce::Justification::right);
         }
-        else
-        {
-            graphics.setColour (areaFill.withAlpha (0.35f));
-            graphics.fillRect (selRect);
-            graphics.setColour (areaColour);
-            graphics.drawRect (selRect, 2);
-        }
-
-        // Frequency labels inside screen
-        graphics.setColour (juce::Colours::white);
-        graphics.setFont (13.0f);
-        const auto labelX = area.getX() + 5;
-        for (const auto item : { std::pair<double, const char*> { 20000.0, "20k" },
-                                 { 10000.0, "10k" }, { 5000.0, "5k" },
-                                 { 1000.0, "1k" }, { 100.0, "100" } })
-        {
-            if (item.first > nyquist)
-                continue;
-            const auto fraction = std::log (item.first / 20.0) / std::log (nyquist / 20.0);
-            const auto y = (int) std::round (area.getBottom() - fraction * area.getHeight());
-            graphics.setColour (juce::Colour (0xbb202020));
-            graphics.fillRect (labelX - 2, y - 9, 36, 17);
-            graphics.setColour (juce::Colours::white);
-            graphics.drawText (item.second, labelX, y - 8, 34, 15, juce::Justification::left);
-        }
-
-        // Watermark labels L/R or F/B
-        graphics.setColour (juce::Colour (0x661a9e85));
-        graphics.setFont (32.0f);
-        graphics.drawText (isDepth ? "F" : "L", area.getX() + 6, area.getBottom() - 45, 40, 40,
-                           juce::Justification::left);
-        graphics.drawText (isDepth ? "B" : "R", area.getRight() - 46, area.getBottom() - 45, 40, 40,
-                           juce::Justification::right);
 
         // Scale labels below screen (y = 409, height = 12)
-        graphics.setColour (mutedText);
-        graphics.setFont (11.0f);
+        graphics.setColour (pal.textMain.withAlpha (0.85f));
+        graphics.setFont (themeFonts.getNumericFontOptions (10.5f));
         const auto scaleLabels = isDepth ? std::array<const char*, 5> { "0", "25", "50", "75", "100" }
                                          : std::array<const char*, 5> { "-1", "-0.5", "0", "0.5", "1" };
         for (int i = 0; i < 5; ++i)
@@ -354,14 +454,15 @@ void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
     drawScopeScreen (rightArea, true, depthImage);
 
     // Control panel (y = 422 onwards)
-    graphics.setColour (controlBackground);
+    graphics.setColour (pal.panelBg);
     graphics.fillRect (0, 422, (int) designWidth, 190);
 
-    // Status bar (y = 422 to 440)
-    graphics.setColour (statusBarBackground);
-    graphics.fillRect (0, 422, (int) designWidth, 19);
-    graphics.setColour (juce::Colour (0xff1a1a1a));
-    graphics.drawHorizontalLine (441, 0.0f, designWidth);
+    // Status bar (y = 422 to 444)
+    graphics.setColour (pal.baseBg);
+    graphics.fillRect (0, 422, (int) designWidth, 22);
+    graphics.setColour (pal.subDecor);
+    graphics.drawHorizontalLine (422, 0.0f, designWidth);
+    graphics.drawHorizontalLine (444, 0.0f, designWidth);
 
     // Formatted frequency and pan text
     const auto nyquist = processor.getAnalysisSampleRate() * 0.5;
@@ -391,8 +492,8 @@ void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
     };
 
     const auto modePrefix = invert ? text (u8"【反転】 ") : juce::String();
-    graphics.setColour (invert ? juce::Colour (0xffff6666) : lightText);
-    graphics.setFont (12.0f);
+    graphics.setColour (invert ? juce::Colour (0xffff4444) : pal.textMain);
+    graphics.setFont (themeFonts.getJapaneseFontOptions (14.0f));
     const auto freqStatus = text (u8"周波数: ") + formatHz (lowHz) + " - " + formatHz (highHz)
                           + " (" + juce::String (freqWidth * 100.0f, 0) + "%)";
     const auto panStatus = text (u8"定位: ") + formatPan (centre) + " (" + text (u8"幅 ")
@@ -400,96 +501,114 @@ void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
     const auto depthStatus = text (u8"奥行: ") + juce::String (depthCentre * 100.0f, 0) + "% ("
                            + text (u8"幅 ") + juce::String (depthWidth * 100.0f, 0) + "%)";
 
-    graphics.drawText (modePrefix + freqStatus + "    |    " + panStatus, 20, 424, 560, 16, juce::Justification::left);
-    graphics.setColour (lightText);
-    graphics.drawText (depthStatus, 615, 424, 196, 16, juce::Justification::left);
+    graphics.drawText (modePrefix + freqStatus + "   |   " + panStatus, 20, 424, 570, 19, juce::Justification::left);
+    graphics.setColour (pal.textMain);
+    graphics.drawText (depthStatus, 615, 424, 196, 19, juce::Justification::left);
 
-    // Button drawing helper
-    const auto drawButton = [&graphics] (juce::Rectangle<int> bounds, const juce::String& btnText, bool highlighted = false)
+    // Preset action row aligned cleanly under the two scope screens (y = 449, height = 26)
+    drawCapsuleButton ({  20.0f, 449.0f, 174.0f, 26.0f }, text (u8"定位最大化"), false, false, CapFont::Japanese, 14.0f);
+    drawCapsuleButton ({ 213.0f, 449.0f, 174.0f, 26.0f }, text (u8"定位中央"), false, false, CapFont::Japanese, 14.0f);
+    drawCapsuleButton ({ 406.0f, 449.0f, 174.0f, 26.0f }, text (u8"周波数最大化"), false, false, CapFont::Japanese, 14.0f);
+    drawCapsuleButton ({ 615.0f, 449.0f, 196.0f, 26.0f }, text (u8"奥行最大化"), false, false, CapFont::Japanese, 14.0f);
+
+    // Crisp vertical column dividers for sliders & toggles
+    graphics.setColour (pal.subDecor);
+    graphics.drawVerticalLine (346, 482.0f, 566.0f);
+    graphics.drawVerticalLine (678, 482.0f, 566.0f);
+    graphics.drawHorizontalLine (568, 20.0f, 811.0f);
+
+    // Labels for sliders (larger crisp text, aligned cleanly with 160px sliders + % readouts)
+    graphics.setColour (pal.textMain);
+    graphics.setFont (themeFonts.getJapaneseFontOptions (14.5f));
+    graphics.drawText (text (u8"抽出強度"),       20, 485, 104, 22, juce::Justification::left);
+    graphics.drawText (text (u8"境界の滑らかさ"), 20, 513, 108, 22, juce::Justification::left);
+    graphics.drawText (text (u8"残響抑制"),       20, 541, 104, 22, juce::Justification::left);
+    graphics.drawText (text (u8"再生音量"),      358, 485, 100, 22, juce::Justification::left);
+    graphics.drawText (text (u8"定位スケール"),  358, 513, 102, 22, juce::Justification::left);
+    graphics.drawText (text (u8"カラースケール"),358, 541, 104, 22, juce::Justification::left);
+
+    const auto drawHorizontalSlider = [&] (float sx, float sy, const char* paramId, float defaultVal)
     {
-        graphics.setColour (highlighted ? juce::Colour (0xff707070) : juce::Colour (0xff505050));
-        graphics.fillRect (bounds);
-        graphics.setColour (juce::Colour (0xff888888));
-        graphics.drawRect (bounds, 1);
-        graphics.setColour (lightText);
-        graphics.setFont (13.0f);
-        graphics.drawText (btnText, bounds, juce::Justification::centred);
-    };
-    const auto drawButtonDisabled = [&graphics] (juce::Rectangle<int> bounds, const juce::String& btnText)
-    {
-        graphics.setColour (juce::Colour (0xff383838));
-        graphics.fillRect (bounds);
-        graphics.setColour (juce::Colour (0xff555555));
-        graphics.drawRect (bounds, 1);
-        graphics.setColour (mutedText);
-        graphics.setFont (13.0f);
-        graphics.drawText (btnText, bounds, juce::Justification::centred);
-    };
+        const auto* valPtr = processor.parameters.getRawParameterValue (paramId);
+        const float norm = juce::jlimit (0.0f, 1.0f, valPtr != nullptr ? valPtr->load() : defaultVal);
+        const float sliderW = 160.0f;
+        const auto trackRect = juce::Rectangle<float> (sx, sy - 4.0f, sliderW, 8.0f);
+        graphics.setColour (pal.baseBg);
+        graphics.fillRoundedRectangle (trackRect, 4.0f);
+        graphics.setColour (pal.subDecor);
+        graphics.drawRoundedRectangle (trackRect, 4.0f, 1.2f);
 
-    // Preset buttons (y = 445, height = 22)
-    drawButton ({ 97, 445, 86, 22 }, text (u8"定位最大化"));
-    drawButton ({ 257, 445, 86, 22 }, text (u8"定位中央"));
-    drawButton ({ 418, 445, 86, 22 }, text (u8"周波数最大化"));
-    drawButton ({ 672, 445, 86, 22 }, text (u8"奥行最大化"));
+        const float fillW = norm * sliderW;
+        if (fillW > 1.0f)
+        {
+            graphics.setColour (pal.mainAccent);
+            graphics.fillRoundedRectangle (sx, sy - 4.0f, fillW, 8.0f, 4.0f);
+        }
 
-    // Labels for sliders
-    graphics.setColour (lightText);
-    graphics.setFont (14.0f);
-    graphics.drawText (text (u8"抽出強度"), 20, 477, 90, 18, juce::Justification::left);
-    graphics.drawText (text (u8"境界の滑らかさ"), 20, 509, 110, 18, juce::Justification::left);
-    graphics.drawText (text (u8"残響抑制"), 20, 541, 90, 18, juce::Justification::left);
-    graphics.drawText (text (u8"再生音量"), 450, 477, 78, 18, juce::Justification::left);
-    graphics.drawText (text (u8"定位スケール"), 450, 509, 78, 18, juce::Justification::left);
-    graphics.drawText (text (u8"カラースケール"), 450, 541, 90, 18, juce::Justification::left);
+        const float knobX = sx + fillW;
+        const auto knobRect = juce::Rectangle<float> (knobX - 6.0f, sy - 9.0f, 12.0f, 18.0f);
+        graphics.setColour (pal.baseBg);
+        graphics.fillRoundedRectangle (knobRect, 5.0f);
+        graphics.setColour (pal.mainAccent);
+        graphics.drawRoundedRectangle (knobRect, 5.0f, 1.6f);
+
+        // Numeric percentage readout
+        graphics.setColour (pal.textMain.withAlpha (0.85f));
+        graphics.setFont (themeFonts.getNumericFontOptions (13.0f));
+        graphics.drawText (juce::String ((int) std::round (norm * 100.0f)) + "%",
+                           (int) (sx + sliderW + 8.0f), (int) (sy - 10.0f), 42, 20, juce::Justification::right);
+    };
 
     // Left sliders (Extraction amount, Mask softness, Reverb reduction)
-    for (const auto y : { 486, 518, 550 })
-    {
-        graphics.setColour (juce::Colour (0xffbbbbbb));
-        graphics.fillRect (130, y - 3, 135, 6);
-        const auto* id = y == 486 ? "extractionAmount" : (y == 518 ? "maskSoftness" : "reverbReduction");
-        const auto* value = processor.parameters.getRawParameterValue (id);
-        const auto knobX = 130 + (int) std::round ((value != nullptr ? value->load() : 0.0f) * 135.0f);
-        graphics.setColour (juce::Colour (0xffe0e0e0));
-        graphics.fillRect (knobX - 4, y - 8, 8, 16);
-    }
+    drawHorizontalSlider (128.0f, 496.0f, "extractionAmount", 1.0f);
+    drawHorizontalSlider (128.0f, 524.0f, "maskSoftness", 0.15f);
+    drawHorizontalSlider (128.0f, 552.0f, "reverbReduction", 0.0f);
 
     // Right sliders (Output volume, Position scale, Colour scale)
-    for (const auto y : { 486, 518, 550 })
-    {
-        graphics.setColour (juce::Colour (0xffbbbbbb));
-        graphics.fillRect (540, y - 3, 135, 6);
-        const auto* id = y == 486 ? "outputVolume" : (y == 518 ? "positionScale" : "colourScale");
-        const auto* value = processor.parameters.getRawParameterValue (id);
-        const auto knobX = 540 + (int) std::round ((value != nullptr ? value->load() : 0.5f) * 135.0f);
-        graphics.setColour (juce::Colour (0xffe0e0e0));
-        graphics.fillRect (knobX - 4, y - 8, 8, 16);
-    }
+    drawHorizontalSlider (462.0f, 496.0f, "outputVolume", 1.0f);
+    drawHorizontalSlider (462.0f, 524.0f, "positionScale", 0.5f);
+    drawHorizontalSlider (462.0f, 552.0f, "colourScale", 0.5f);
 
-    // Checkboxes
-    for (const auto& item : { std::pair<juce::String, int> { text (u8"定位固定"), 476 },
-                              { text (u8"周波数固定"), 500 },
-                              { text (u8"抽出エリア反転"), 524 },
+    // Checkboxes (Column 3: x = 690..812, row pitch = 22px)
+    for (const auto& item : { std::pair<juce::String, int> { text (u8"定位固定"), 482 },
+                              { text (u8"周波数固定"), 504 },
+                              { text (u8"抽出エリア反転"), 526 },
                               { text (u8"ビジュアルなし"), 548 } })
     {
-        const auto* id = item.second == 476 ? "positionLock"
-                       : item.second == 500 ? "frequencyLock"
-                       : item.second == 524 ? "invertArea" : "noVisual";
+        const auto* id = item.second == 482 ? "positionLock"
+                       : item.second == 504 ? "frequencyLock"
+                       : item.second == 526 ? "invertArea" : "noVisual";
         const auto* value = processor.parameters.getRawParameterValue (id);
-        graphics.setColour (value != nullptr && value->load() > 0.5f ? areaColour : juce::Colours::white);
-        graphics.fillRect (706, item.second, 14, 14);
-        graphics.setColour (lightText);
-        graphics.drawRect (706, item.second, 14, 14, 1);
-        graphics.setFont (13.0f);
-        graphics.drawText (item.first, 726, item.second - 2, 110, 18, juce::Justification::left);
+        const bool isChecked = value != nullptr && value->load() > 0.5f;
+        const auto boxRect = juce::Rectangle<float> (690.0f, (float) item.second, 16.0f, 16.0f);
+
+        if (isChecked)
+        {
+            const auto fillCol = item.second == 526 ? juce::Colour (0xffff3333) : pal.mainAccent;
+            graphics.setColour (fillCol);
+            graphics.fillRoundedRectangle (boxRect, 3.5f);
+            graphics.setColour (pal.textInverted);
+            graphics.fillEllipse (boxRect.reduced (4.5f));
+        }
+        else
+        {
+            graphics.setColour (pal.baseBg);
+            graphics.fillRoundedRectangle (boxRect, 3.5f);
+            graphics.setColour (pal.mainAccent);
+            graphics.drawRoundedRectangle (boxRect, 3.5f, 1.5f);
+        }
+
+        graphics.setColour (pal.textMain);
+        graphics.setFont (themeFonts.getJapaneseFontOptions (13.5f));
+        graphics.drawText (item.first, 712, item.second - 2, 102, 20, juce::Justification::left);
     }
 
-    // Bottom transport bar (y = 572, height = 28)
+    // Bottom transport bar (y = 574, height = 28)
     // "Return to start" / "Play/Stop" buttons are display-only; host transport cannot be controlled from plugin UI.
-    drawButtonDisabled ({ 94, 572, 73, 28 }, text (u8"先頭へ"));
-    drawButtonDisabled ({ 180, 572, 87, 28 }, text (u8"再生 / 停止"));
-    drawButton ({ 280, 572, 75, 28 }, isSlotB ? text (u8"Slot B") : text (u8"Slot A"), isSlotB);
-    drawButton ({ 368, 572, 95, 28 }, text (u8"プリセット ▼"));
+    drawCapsuleButton ({  94.0f, 574.0f,  78.0f, 28.0f }, text (u8"先頭へ"), false, true, CapFont::Japanese, 13.5f);
+    drawCapsuleButton ({ 180.0f, 574.0f, 100.0f, 28.0f }, text (u8"再生 / 停止"), false, true, CapFont::Japanese, 13.5f);
+    drawCapsuleButton ({ 288.0f, 574.0f,  80.0f, 28.0f }, isSlotB ? text (u8"Slot B") : text (u8"Slot A"), isSlotB, false, CapFont::Numeric, 14.0f);
+    drawCapsuleButton ({ 376.0f, 574.0f, 112.0f, 28.0f }, text (u8"プリセット ▼"), false, false, CapFont::Japanese, 13.5f);
 
     const auto playInfo = processor.getPlayheadInfo();
     const auto rateText = juce::String (processor.getAnalysisSampleRate(), 0) + " Hz";
@@ -503,15 +622,16 @@ void OtokirisAudioProcessorEditor::paint (juce::Graphics& graphics)
                        + juce::String (playInfo.timeSigDenominator) + ")";
     const auto transportText = playInfo.isPlaying ? text (u8"再生中") : text (u8"停止中");
 
-    graphics.setColour (lightText);
-    graphics.setFont (12.0f);
-    graphics.drawText (rateText, 20, 576, 70, 18, juce::Justification::left);
+    graphics.setColour (pal.textMain);
+    graphics.setFont (themeFonts.getNumericFontOptions (14.0f));
+    graphics.drawText (rateText, 20, 578, 72, 20, juce::Justification::left);
 
     // Host timeline & tempo status
     const auto hostInfoText = bpmText + "  |  " + timeText;
-    graphics.drawText (hostInfoText, 475, 576, 240, 18, juce::Justification::left);
-    graphics.setColour (playInfo.isPlaying ? juce::Colour (0xff35cfa0) : mutedText);
-    graphics.drawText (transportText, 725, 576, 80, 18, juce::Justification::right);
+    graphics.drawText (hostInfoText, 498, 578, 226, 20, juce::Justification::left);
+    graphics.setColour (playInfo.isPlaying ? pal.mainAccent : pal.textMain.withAlpha (0.65f));
+    graphics.setFont (themeFonts.getJapaneseFontOptions (14.5f));
+    graphics.drawText (transportText, 730, 578, 81, 20, juce::Justification::right);
 }
 
 void OtokirisAudioProcessorEditor::resized()
@@ -530,7 +650,11 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
     const auto setParam = [this] (const char* id, float value)
     {
         if (auto* parameter = processor.parameters.getParameter (id))
+        {
+            parameter->beginChangeGesture();
             parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
+            parameter->endChangeGesture();
+        }
     };
 
     switch (presetId)
@@ -546,7 +670,11 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
             setParam ("depthCentre", 0.20f);
             setParam ("depthWidth", 0.40f);
             if (auto* p = processor.parameters.getParameter ("invertArea"))
+            {
+                p->beginChangeGesture();
                 p->setValueNotifyingHost (0.0f);
+                p->endChangeGesture();
+            }
             break;
         }
         case 2: // Vocal Cut / Karaoke (Invert Center)
@@ -560,7 +688,11 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
             setParam ("depthCentre", 0.20f);
             setParam ("depthWidth", 0.40f);
             if (auto* p = processor.parameters.getParameter ("invertArea"))
+            {
+                p->beginChangeGesture();
                 p->setValueNotifyingHost (1.0f);
+                p->endChangeGesture();
+            }
             break;
         }
         case 3: // Bass Extract
@@ -574,7 +706,11 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
             setParam ("depthCentre", 0.15f);
             setParam ("depthWidth", 0.35f);
             if (auto* p = processor.parameters.getParameter ("invertArea"))
+            {
+                p->beginChangeGesture();
                 p->setValueNotifyingHost (0.0f);
+                p->endChangeGesture();
+            }
             break;
         }
         case 4: // Guitar Left
@@ -588,7 +724,11 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
             setParam ("depthCentre", 0.30f);
             setParam ("depthWidth", 0.60f);
             if (auto* p = processor.parameters.getParameter ("invertArea"))
+            {
+                p->beginChangeGesture();
                 p->setValueNotifyingHost (0.0f);
+                p->endChangeGesture();
+            }
             break;
         }
         case 5: // Guitar Right
@@ -602,7 +742,11 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
             setParam ("depthCentre", 0.30f);
             setParam ("depthWidth", 0.60f);
             if (auto* p = processor.parameters.getParameter ("invertArea"))
+            {
+                p->beginChangeGesture();
                 p->setValueNotifyingHost (0.0f);
+                p->endChangeGesture();
+            }
             break;
         }
         case 6: // Snare / Drums
@@ -616,7 +760,11 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
             setParam ("depthCentre", 0.35f);
             setParam ("depthWidth", 0.70f);
             if (auto* p = processor.parameters.getParameter ("invertArea"))
+            {
+                p->beginChangeGesture();
                 p->setValueNotifyingHost (0.0f);
+                p->endChangeGesture();
+            }
             break;
         }
         case 7: // High Arpeggio (1.2kHz - Nyquist)
@@ -630,7 +778,11 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
             setParam ("depthCentre", 0.5f);
             setParam ("depthWidth", 1.0f);
             if (auto* p = processor.parameters.getParameter ("invertArea"))
+            {
+                p->beginChangeGesture();
                 p->setValueNotifyingHost (0.0f);
+                p->endChangeGesture();
+            }
             break;
         }
         case 8: // Ultra High / Air (3.5kHz - Nyquist)
@@ -644,7 +796,11 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
             setParam ("depthCentre", 0.5f);
             setParam ("depthWidth", 1.0f);
             if (auto* p = processor.parameters.getParameter ("invertArea"))
+            {
+                p->beginChangeGesture();
                 p->setValueNotifyingHost (0.0f);
+                p->endChangeGesture();
+            }
             break;
         }
         case 9: // Reset All (Full spectrum & full pan)
@@ -656,7 +812,11 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
             setParam ("depthCentre", 0.5f);
             setParam ("depthWidth", 1.0f);
             if (auto* p = processor.parameters.getParameter ("invertArea"))
+            {
+                p->beginChangeGesture();
                 p->setValueNotifyingHost (0.0f);
+                p->endChangeGesture();
+            }
             break;
         }
         default:
@@ -670,15 +830,25 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
     const auto scale = juce::jmin (getWidth() / 825.0f, getHeight() / 612.0f);
     const auto point = (event.position - juce::Point<float> ((getWidth() - 825.0f * scale) * 0.5f,
                                                               (getHeight() - 612.0f * scale) * 0.5f)) / scale;
-    const auto setParameter = [this] (const char* id, float value)
+    const auto setParameter = [this] (const char* id, float value, bool withGesture = true)
     {
         if (auto* parameter = processor.parameters.getParameter (id))
+        {
+            if (withGesture)
+                parameter->beginChangeGesture();
             parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
+            if (withGesture)
+                parameter->endChangeGesture();
+        }
     };
     const auto toggleParameter = [this] (const char* id)
     {
         if (auto* parameter = processor.parameters.getParameter (id))
+        {
+            parameter->beginChangeGesture();
             parameter->setValueNotifyingHost (parameter->getValue() > 0.5f ? 0.0f : 1.0f);
+            parameter->endChangeGesture();
+        }
     };
 
     const auto getParamVal = [this] (const char* id) -> float
@@ -688,64 +858,78 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
         return 0.0f;
     };
 
-    // Preset buttons (y = 445, height = 22)
-    if (juce::Rectangle<float> (97, 445, 86, 22).contains (point))
+    // Theme toggle buttons (top-right, y = 5, height = 24)
+    if (juce::Rectangle<float> (678.0f, 5.0f, 64.0f, 24.0f).contains (point))
+    {
+        isDarkTheme = ! isDarkTheme;
+        repaint();
+        return;
+    }
+    else if (juce::Rectangle<float> (748.0f, 5.0f, 65.0f, 24.0f).contains (point))
+    {
+        isCyanTheme = ! isCyanTheme;
+        repaint();
+        return;
+    }
+
+    // Preset buttons (y = 449, height = 26)
+    if (juce::Rectangle<float> (20.0f, 449.0f, 174.0f, 26.0f).contains (point))
     {
         const float currentW = getParamVal ("positionWidth");
         const float currentC = getParamVal ("positionCentre");
         if (currentW >= 0.98f)
         {
-            setParameter ("positionCentre", savedPositionCentre);
-            setParameter ("positionWidth", savedPositionWidth);
+            setParameter ("positionCentre", savedBtnPosCentre);
+            setParameter ("positionWidth", savedBtnPosWidth);
         }
         else
         {
-            savedPositionCentre = currentC;
-            savedPositionWidth = currentW;
+            savedBtnPosCentre = currentC;
+            savedBtnPosWidth = currentW;
             setParameter ("positionCentre", 0.0f);
             setParameter ("positionWidth", 1.0f);
         }
         repaint();
         return;
     }
-    else if (juce::Rectangle<float> (257, 445, 86, 22).contains (point))
+    else if (juce::Rectangle<float> (213.0f, 449.0f, 174.0f, 26.0f).contains (point))
     {
         setParameter ("positionCentre", 0.0f);
         repaint();
         return;
     }
-    else if (juce::Rectangle<float> (418, 445, 86, 22).contains (point))
+    else if (juce::Rectangle<float> (406.0f, 449.0f, 174.0f, 26.0f).contains (point))
     {
         const float currentW = getParamVal ("frequencyWidth");
         const float currentC = getParamVal ("frequencyCentre");
         if (currentW >= 0.98f)
         {
-            setParameter ("frequencyCentre", savedPositionFreqCentre);
-            setParameter ("frequencyWidth", savedPositionFreqWidth);
+            setParameter ("frequencyCentre", savedBtnFreqCentre);
+            setParameter ("frequencyWidth", savedBtnFreqWidth);
         }
         else
         {
-            savedPositionFreqCentre = currentC;
-            savedPositionFreqWidth = currentW;
+            savedBtnFreqCentre = currentC;
+            savedBtnFreqWidth = currentW;
             setParameter ("frequencyCentre", 0.5f);
             setParameter ("frequencyWidth", 1.0f);
         }
         repaint();
         return;
     }
-    else if (juce::Rectangle<float> (672, 445, 86, 22).contains (point))
+    else if (juce::Rectangle<float> (615.0f, 449.0f, 196.0f, 26.0f).contains (point))
     {
         const float currentW = getParamVal ("depthWidth");
         const float currentC = getParamVal ("depthCentre");
         if (currentW >= 0.98f)
         {
-            setParameter ("depthCentre", savedDepthCentre);
-            setParameter ("depthWidth", savedDepthWidth);
+            setParameter ("depthCentre", savedBtnDepthCentre);
+            setParameter ("depthWidth", savedBtnDepthWidth);
         }
         else
         {
-            savedDepthCentre = currentC;
-            savedDepthWidth = currentW;
+            savedBtnDepthCentre = currentC;
+            savedBtnDepthWidth = currentW;
             setParameter ("depthCentre", 0.5f);
             setParameter ("depthWidth", 1.0f);
         }
@@ -753,26 +937,26 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
         return;
     }
 
-    // Checkboxes (y = 476, 500, 524, 548)
-    else if (juce::Rectangle<float> (706, 476, 140, 18).contains (point))
+    // Checkboxes (y = 482, 504, 526, 548)
+    else if (juce::Rectangle<float> (690.0f, 480.0f, 124.0f, 20.0f).contains (point))
     {
         toggleParameter ("positionLock");
         repaint();
         return;
     }
-    else if (juce::Rectangle<float> (706, 500, 140, 18).contains (point))
+    else if (juce::Rectangle<float> (690.0f, 502.0f, 124.0f, 20.0f).contains (point))
     {
         toggleParameter ("frequencyLock");
         repaint();
         return;
     }
-    else if (juce::Rectangle<float> (706, 524, 140, 18).contains (point))
+    else if (juce::Rectangle<float> (690.0f, 524.0f, 124.0f, 20.0f).contains (point))
     {
         toggleParameter ("invertArea");
         repaint();
         return;
     }
-    else if (juce::Rectangle<float> (706, 548, 140, 18).contains (point))
+    else if (juce::Rectangle<float> (690.0f, 546.0f, 124.0f, 20.0f).contains (point))
     {
         toggleParameter ("noVisual");
         repaint();
@@ -780,7 +964,7 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
     }
 
     // A/B switch button
-    else if (juce::Rectangle<float> (280, 572, 75, 28).contains (point))
+    else if (juce::Rectangle<float> (288.0f, 574.0f, 80.0f, 28.0f).contains (point))
     {
         auto saveSnapshot = [&] (StateSnapshot& dst)
         {
@@ -813,7 +997,11 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
             setParameter ("reverbReduction",  src.reverbRed);
             setParameter ("outputVolume",     src.outputVol);
             if (auto* p = processor.parameters.getParameter ("invertArea"))
+            {
+                p->beginChangeGesture();
                 p->setValueNotifyingHost (src.invert ? 1.0f : 0.0f);
+                p->endChangeGesture();
+            }
         };
 
         if (! isSlotB)
@@ -833,7 +1021,7 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
     }
 
     // Preset dropdown menu
-    else if (juce::Rectangle<float> (368, 572, 95, 28).contains (point))
+    else if (juce::Rectangle<float> (376.0f, 574.0f, 112.0f, 28.0f).contains (point))
     {
         juce::PopupMenu menu;
         menu.addItem (1, text (u8"1. ボーカル抽出 (Center 220Hz-8kHz)"));
@@ -854,18 +1042,18 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
         return;
     }
 
-    // Sliders
-    else if (juce::Rectangle<float> (130, 476, 135, 20).contains (point))
+    // Sliders (width = 160px)
+    else if (juce::Rectangle<float> (128.0f, 486.0f, 160.0f, 20.0f).contains (point))
         activeControl = 4;
-    else if (juce::Rectangle<float> (130, 508, 135, 20).contains (point))
+    else if (juce::Rectangle<float> (128.0f, 514.0f, 160.0f, 20.0f).contains (point))
         activeControl = 5;
-    else if (juce::Rectangle<float> (130, 540, 135, 20).contains (point))
+    else if (juce::Rectangle<float> (128.0f, 542.0f, 160.0f, 20.0f).contains (point))
         activeControl = 6;
-    else if (juce::Rectangle<float> (540, 476, 135, 20).contains (point))
+    else if (juce::Rectangle<float> (462.0f, 486.0f, 160.0f, 20.0f).contains (point))
         activeControl = 1;
-    else if (juce::Rectangle<float> (540, 508, 135, 20).contains (point))
+    else if (juce::Rectangle<float> (462.0f, 514.0f, 160.0f, 20.0f).contains (point))
         activeControl = 2;
-    else if (juce::Rectangle<float> (540, 540, 135, 20).contains (point))
+    else if (juce::Rectangle<float> (462.0f, 542.0f, 160.0f, 20.0f).contains (point))
         activeControl = 3;
     else
         activeControl = 0;
@@ -873,8 +1061,8 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
     if (activeControl != 0)
     {
         const auto isAdvanced = activeControl >= 4;
-        const auto sliderX = isAdvanced ? 130.0f : 540.0f;
-        const auto value = juce::jlimit (0.0f, 1.0f, (point.x - sliderX) / 135.0f);
+        const auto sliderX = isAdvanced ? 128.0f : 462.0f;
+        const auto value = juce::jlimit (0.0f, 1.0f, (point.x - sliderX) / 160.0f);
         const auto* id = activeControl == 1 ? "outputVolume"
                       : activeControl == 2 ? "positionScale"
                       : activeControl == 3 ? "colourScale"
@@ -882,7 +1070,7 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
                       : activeControl == 5 ? "maskSoftness" : "reverbReduction";
         if (auto* param = processor.parameters.getParameter (id))
             param->beginChangeGesture();
-        setParameter (id, value);
+        setParameter (id, value, false);
         repaint();
         return;
     }
@@ -939,8 +1127,8 @@ void OtokirisAudioProcessorEditor::mouseDrag (const juce::MouseEvent& event)
 
     if (activeControl != 0)
     {
-        const auto sliderX = activeControl >= 4 ? 130.0f : 540.0f;
-        const auto value = juce::jlimit (0.0f, 1.0f, (point.x - sliderX) / 135.0f);
+        const auto sliderX = activeControl >= 4 ? 128.0f : 462.0f;
+        const auto value = juce::jlimit (0.0f, 1.0f, (point.x - sliderX) / 160.0f);
         const auto* id = activeControl == 1 ? "outputVolume"
                       : activeControl == 2 ? "positionScale"
                       : activeControl == 3 ? "colourScale"
