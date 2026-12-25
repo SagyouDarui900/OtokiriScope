@@ -60,15 +60,21 @@ static const HeatmapLUT gHeatmapLUT;
 OtokirisAudioProcessorEditor::OtokirisAudioProcessorEditor (OtokirisAudioProcessor& p)
     : AudioProcessorEditor (&p), processor (p)
 {
+    isDarkTheme = processor.getDarkTheme();
+    isCyanTheme = processor.getCyanTheme();
+    isSlotB     = processor.isAbSlotB();
+
     setSize (825, 612);
     setResizeLimits (640, 480, 1920, 1440);
     setResizable (true, true);
+    updateHeatmapImages (true);
     startTimerHz (25);
 }
 
 OtokirisAudioProcessorEditor::~OtokirisAudioProcessorEditor()
 {
     stopTimer();
+    juce::PopupMenu::dismissAllActiveMenus();
 }
 
 juce::Rectangle<float> OtokirisAudioProcessorEditor::getScopeNormalizedRect (int scopeIndex) const
@@ -105,16 +111,21 @@ juce::Rectangle<float> OtokirisAudioProcessorEditor::getScopeNormalizedRect (int
     }
 }
 
-void OtokirisAudioProcessorEditor::updateHeatmapImages()
+bool OtokirisAudioProcessorEditor::updateHeatmapImages (bool forceRebuild)
 {
     const auto* noVisualParam = processor.parameters.getRawParameterValue ("noVisual");
     if (noVisualParam != nullptr && noVisualParam->load() > 0.5f)
-        return;
-
-    processor.getHeatmapData (rawPanData, rawDepthData);
+        return false;
 
     const auto* colourScaleParam = processor.parameters.getRawParameterValue ("colourScale");
     const float colourScale = colourScaleParam != nullptr ? colourScaleParam->load() : 0.5f;
+    const bool colourChanged = std::abs (colourScale - lastRenderedColourScale) > 1e-4f;
+
+    const bool hasNewFrame = processor.getHeatmapData (rawPanData, rawDepthData, forceRebuild || colourChanged);
+    if (! hasNewFrame && ! colourChanged && ! forceRebuild)
+        return false;
+
+    lastRenderedColourScale = colourScale;
     const float colourGain = std::pow (3.0f, (colourScale - 0.5f) * 3.5f);
 
     juce::Image::BitmapData panPixels (panImage, juce::Image::BitmapData::writeOnly);
@@ -139,19 +150,30 @@ void OtokirisAudioProcessorEditor::updateHeatmapImages()
             *reinterpret_cast<juce::PixelARGB*> (depthRow + x * depthPixels.pixelStride) = gHeatmapLUT.get (depthVal);
         }
     }
+    return true;
 }
 
 void OtokirisAudioProcessorEditor::timerCallback()
 {
-    updateHeatmapImages();
-
     const auto* noVisualParam = processor.parameters.getRawParameterValue ("noVisual");
     const bool noVisual = noVisualParam != nullptr && noVisualParam->load() > 0.5f;
+    const bool noVisualChanged = (noVisual != lastNoVisual);
+    lastNoVisual = noVisual;
+
+    const bool heatmapUpdated = updateHeatmapImages (noVisualChanged && ! noVisual);
+
+    const auto playInfo = processor.getPlayheadInfo();
+    const bool playheadChanged = (playInfo.isPlaying != lastWasPlaying)
+                              || (std::abs (playInfo.timeSeconds - lastTimeSeconds) > 1e-4);
+    lastWasPlaying = playInfo.isPlaying;
+    lastTimeSeconds = playInfo.timeSeconds;
+
     if (! noVisual)
     {
-        repaint();
+        if (heatmapUpdated || playheadChanged || noVisualChanged)
+            repaint();
     }
-    else
+    else if (playheadChanged || noVisualChanged)
     {
         // Repaint status bar + control panel (y=422..612) in actual scaled component coordinates (L4)
         const auto scale = juce::jmin (getWidth() / 825.0f, getHeight() / 612.0f);
@@ -827,6 +849,9 @@ void OtokirisAudioProcessorEditor::applyPreset (int presetId)
 
 void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
 {
+    if (! event.mods.isLeftButtonDown() || event.mods.isPopupMenu())
+        return;
+
     const auto scale = juce::jmin (getWidth() / 825.0f, getHeight() / 612.0f);
     const auto point = (event.position - juce::Point<float> ((getWidth() - 825.0f * scale) * 0.5f,
                                                               (getHeight() - 612.0f * scale) * 0.5f)) / scale;
@@ -862,12 +887,14 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
     if (juce::Rectangle<float> (678.0f, 5.0f, 64.0f, 24.0f).contains (point))
     {
         isDarkTheme = ! isDarkTheme;
+        processor.setDarkTheme (isDarkTheme);
         repaint();
         return;
     }
     else if (juce::Rectangle<float> (748.0f, 5.0f, 65.0f, 24.0f).contains (point))
     {
         isCyanTheme = ! isCyanTheme;
+        processor.setCyanTheme (isCyanTheme);
         repaint();
         return;
     }
@@ -966,8 +993,9 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
     // A/B switch button
     else if (juce::Rectangle<float> (288.0f, 574.0f, 80.0f, 28.0f).contains (point))
     {
-        auto saveSnapshot = [&] (StateSnapshot& dst)
+        auto captureSnapshot = [&] () -> OtokirisAudioProcessor::StateSnapshot
         {
+            OtokirisAudioProcessor::StateSnapshot dst;
             dst.posCentre    = getParamVal ("positionCentre");
             dst.posWidth     = getParamVal ("positionWidth");
             dst.freqCentre   = getParamVal ("frequencyCentre");
@@ -980,9 +1008,10 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
             dst.outputVol    = getParamVal ("outputVolume");
             dst.invert       = getParamVal ("invertArea") > 0.5f;
             dst.hasValue     = true;
+            return dst;
         };
 
-        auto loadSnapshot = [&] (const StateSnapshot& src)
+        auto loadSnapshot = [&] (const OtokirisAudioProcessor::StateSnapshot& src)
         {
             if (! src.hasValue)
                 return;
@@ -1006,16 +1035,17 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
 
         if (! isSlotB)
         {
-            saveSnapshot (slotA);
-            loadSnapshot (slotB);
+            processor.setAbSlot (false, captureSnapshot());
+            loadSnapshot (processor.getAbSlot (true));
             isSlotB = true;
         }
         else
         {
-            saveSnapshot (slotB);
-            loadSnapshot (slotA);
+            processor.setAbSlot (true, captureSnapshot());
+            loadSnapshot (processor.getAbSlot (false));
             isSlotB = false;
         }
+        processor.setAbSlotB (isSlotB);
         repaint();
         return;
     }
@@ -1117,6 +1147,10 @@ void OtokirisAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
             if (auto* p = processor.parameters.getParameter (id))
                 p->beginChangeGesture();
     }
+    else
+    {
+        activeScope = 0;
+    }
 }
 
 void OtokirisAudioProcessorEditor::mouseDrag (const juce::MouseEvent& event)
@@ -1185,7 +1219,12 @@ void OtokirisAudioProcessorEditor::mouseDrag (const juce::MouseEvent& event)
                 area.setY (0.0f);
         }
         if (area.getBottom() > 0.98f)
-            area.setBottom (1.0f);
+        {
+            if (dragEdges & 8)
+                area.setBottom (1.0f);
+            else
+                area.setY (1.0f - area.getHeight());
+        }
     }
     if (! posLocked)
     {
@@ -1197,7 +1236,12 @@ void OtokirisAudioProcessorEditor::mouseDrag (const juce::MouseEvent& event)
                 area.setX (0.0f);
         }
         if (area.getRight() > 0.98f)
-            area.setRight (1.0f);
+        {
+            if (dragEdges & 2)
+                area.setRight (1.0f);
+            else
+                area.setX (1.0f - area.getWidth());
+        }
     }
 
     float centre = 0.0f;
@@ -1265,6 +1309,12 @@ void OtokirisAudioProcessorEditor::mouseUp (const juce::MouseEvent&)
 
 void OtokirisAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent& event)
 {
+    if (! event.mods.isLeftButtonDown() || event.mods.isPopupMenu())
+        return;
+
+    // Close any gesture started by the first mouseDown before issuing discrete double-click gestures
+    mouseUp (event);
+
     const auto scale = juce::jmin (getWidth() / 825.0f, getHeight() / 612.0f);
     const auto point = (event.position - juce::Point<float> ((getWidth() - 825.0f * scale) * 0.5f,
                                                               (getHeight() - 612.0f * scale) * 0.5f)) / scale;
@@ -1351,6 +1401,5 @@ void OtokirisAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent& eve
         }
     }
 
-    mouseUp (event);
     repaint();
 }

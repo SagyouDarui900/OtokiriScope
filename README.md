@@ -14,7 +14,7 @@
 - **フォーマット**: VST3 (64-bit)
 - **対応 OS**: Windows 10 / Windows 11 (64-bit)
 - **フレームワーク**: JUCE 8
-- **バージョン**: 1.1
+- **バージョン**: 1.1.1
 - **ライセンス**: GPLv3
 
 ## 主な機能
@@ -190,11 +190,16 @@ OtokiriScope/
 ├── LICENSE                   # GPLv3 ライセンス条文
 ├── README.md                 # 本説明書（日本語）
 ├── README.en.md              # 説明書（英語）
+├── Resources/                # ロゴ画像・同梱フォント (OFL 1.1)
+├── Tests/
+│   └── OtokiriProcessorTest.cpp # DSP・状態保存・レイテンシ検証テスト
 └── Source/
     ├── PluginProcessor.h     # AudioProcessor 定義、STFT バッファ管理
     ├── PluginProcessor.cpp   # DSP 実装、スペクトルマスク、DAW 同期
     ├── PluginEditor.h        # AudioProcessorEditor 定義、UI 状態
-    └── PluginEditor.cpp      # UI 描画、ヒートマップ生成、マウス処理
+    ├── PluginEditor.cpp      # UI 描画、ヒートマップ生成、マウス処理
+    └── ui/
+        └── OtokiriTheme.h    # テーマカラー・フォント定義
 ```
 
 ## 注意事項

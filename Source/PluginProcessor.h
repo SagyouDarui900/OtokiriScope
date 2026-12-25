@@ -14,6 +14,7 @@ public:
     void releaseResources() override;
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -45,10 +46,39 @@ public:
         std::array<float, numBands * numSlots> depth {};
     };
 
-    void getHeatmapData (std::array<float, numBands * numSlots>& outPan,
-                         std::array<float, numBands * numSlots>& outDepth) const noexcept;
+    // Returns true if a new frame was swapped in (or forceCopy was true).
+    bool getHeatmapData (std::array<float, numBands * numSlots>& outPan,
+                         std::array<float, numBands * numSlots>& outDepth,
+                         bool forceCopy = false) const noexcept;
     double getAnalysisSampleRate() const noexcept { return analysisSampleRate.load(); }
     bool isHostPlaying() const noexcept { return hostPlaying.load(); }
+
+    // Persistent A/B snapshots & theme state (survive editor close/reopen and DAW save/load)
+    struct StateSnapshot
+    {
+        float posCentre = 0.0f;
+        float posWidth = 0.55f;
+        float freqCentre = 0.5f;
+        float freqWidth = 0.67f;
+        float depthCentre = 0.5f;
+        float depthWidth = 1.0f;
+        float extAmount = 1.0f;
+        float maskSoftness = 0.15f;
+        float reverbRed = 0.0f;
+        float outputVol = 1.0f;
+        bool invert = false;
+        bool hasValue = false;
+    };
+
+    StateSnapshot getAbSlot (bool slotB) const;
+    void setAbSlot (bool slotB, const StateSnapshot& snapshot);
+    bool isAbSlotB() const noexcept { return activeAbSlotB.load (std::memory_order_relaxed); }
+    void setAbSlotB (bool slotB) noexcept { activeAbSlotB.store (slotB, std::memory_order_relaxed); }
+
+    bool getDarkTheme() const noexcept { return darkTheme.load (std::memory_order_relaxed); }
+    void setDarkTheme (bool dark) noexcept { darkTheme.store (dark, std::memory_order_relaxed); }
+    bool getCyanTheme() const noexcept { return cyanTheme.load (std::memory_order_relaxed); }
+    void setCyanTheme (bool cyan) noexcept { cyanTheme.store (cyan, std::memory_order_relaxed); }
 
     // Non-linear pan mapping for visual zoom/scale (positionScale: 0.5 = linear)
     static float warpPan (float pan, float positionScale) noexcept;
@@ -88,6 +118,36 @@ private:
     int olaReadPos = 0;
     int samplesSinceLastHop = 0;
 
+    // Latency-aligned dry delay buffer for processBlockBypassed() (exact fftSize - 1 samples)
+    std::array<std::vector<float>, 2> bypassDelayBuffer;
+    int bypassDelayPos = 0;
+
+    // Cached raw parameter pointers (zero string lookups on the audio thread)
+    std::atomic<float>* pOutputVolume = nullptr;
+    std::atomic<float>* pPositionScale = nullptr;
+    std::atomic<float>* pColourScale = nullptr;
+    std::atomic<float>* pPositionCentre = nullptr;
+    std::atomic<float>* pPositionWidth = nullptr;
+    std::atomic<float>* pFrequencyCentre = nullptr;
+    std::atomic<float>* pFrequencyWidth = nullptr;
+    std::atomic<float>* pDepthCentre = nullptr;
+    std::atomic<float>* pDepthWidth = nullptr;
+    std::atomic<float>* pPositionLock = nullptr;
+    std::atomic<float>* pFrequencyLock = nullptr;
+    std::atomic<float>* pInvertArea = nullptr;
+    std::atomic<float>* pNoVisual = nullptr;
+    std::atomic<float>* pExtractionAmount = nullptr;
+    std::atomic<float>* pMaskSoftness = nullptr;
+    std::atomic<float>* pReverbReduction = nullptr;
+
+    // Persistent A/B & theme storage
+    mutable juce::CriticalSection uiStateLock;
+    StateSnapshot abSlotA;
+    StateSnapshot abSlotB;
+    std::atomic<bool> activeAbSlotB { false };
+    std::atomic<bool> darkTheme { true };
+    std::atomic<bool> cyanTheme { true };
+
     // Lock-free 3-slot triple buffer for race-free heatmap sharing (audio producer -> message-thread consumer)
     std::array<HeatmapGrid, 3> heatmapGrids;
     mutable std::atomic<int> middleGridState { 0 }; // bits 0..1: middle slot index, bit 2 (0x4): new frame ready
@@ -118,9 +178,10 @@ private:
     juce::int64 lastHostSample = 0;
     bool haveHostPosition = false;
 
-    void processSTFTFrame();
+    void processSTFTFrame (bool allowSignalHeatmapFallback);
     void resetSTFTBuffers();
     void updateBinMapping (double sampleRate);
+    void sanitizeStateTree (juce::ValueTree& tree);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OtokirisAudioProcessor)
 };

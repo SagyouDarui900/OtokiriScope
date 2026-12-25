@@ -14,7 +14,7 @@ Complex spectral masking with a 4096-point short-time Fourier transform (STFT) a
 - **Format**: VST3 (64-bit)
 - **OS**: Windows 10 / Windows 11 (64-bit)
 - **Framework**: JUCE 8
-- **Version**: 1.1
+- **Version**: 1.1.1
 - **License**: GPLv3
 
 ## Features
@@ -190,11 +190,16 @@ OtokiriScope/
 ├── LICENSE                   # GPLv3 license text
 ├── README.md                 # This document (Japanese)
 ├── README.en.md              # Documentation (English)
+├── Resources/                # Logo image and bundled fonts (OFL 1.1)
+├── Tests/
+│   └── OtokiriProcessorTest.cpp # DSP, state persistence, and latency tests
 └── Source/
     ├── PluginProcessor.h     # AudioProcessor definition, STFT buffer management
     ├── PluginProcessor.cpp   # DSP implementation, spectral mask, DAW sync
     ├── PluginEditor.h        # AudioProcessorEditor definition, UI state
-    └── PluginEditor.cpp      # UI drawing, heat map generation, mouse handling
+    ├── PluginEditor.cpp      # UI drawing, heat map generation, mouse handling
+    └── ui/
+        └── OtokiriTheme.h    # Theme colors and font definitions
 ```
 
 ## Notes

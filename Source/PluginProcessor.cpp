@@ -12,20 +12,61 @@ OtokirisAudioProcessor::OtokirisAudioProcessor()
     inputFifo[1].resize (fftSize, 0.0f);
     outputOlaBuffer[0].resize (olaBufferSize, 0.0f);
     outputOlaBuffer[1].resize (olaBufferSize, 0.0f);
+    bypassDelayBuffer[0].resize (fftSize - 1, 0.0f);
+    bypassDelayBuffer[1].resize (fftSize - 1, 0.0f);
+
+    pOutputVolume     = parameters.getRawParameterValue ("outputVolume");
+    pPositionScale    = parameters.getRawParameterValue ("positionScale");
+    pColourScale      = parameters.getRawParameterValue ("colourScale");
+    pPositionCentre   = parameters.getRawParameterValue ("positionCentre");
+    pPositionWidth    = parameters.getRawParameterValue ("positionWidth");
+    pFrequencyCentre  = parameters.getRawParameterValue ("frequencyCentre");
+    pFrequencyWidth   = parameters.getRawParameterValue ("frequencyWidth");
+    pDepthCentre      = parameters.getRawParameterValue ("depthCentre");
+    pDepthWidth       = parameters.getRawParameterValue ("depthWidth");
+    pPositionLock     = parameters.getRawParameterValue ("positionLock");
+    pFrequencyLock    = parameters.getRawParameterValue ("frequencyLock");
+    pInvertArea       = parameters.getRawParameterValue ("invertArea");
+    pNoVisual         = parameters.getRawParameterValue ("noVisual");
+    pExtractionAmount = parameters.getRawParameterValue ("extractionAmount");
+    pMaskSoftness     = parameters.getRawParameterValue ("maskSoftness");
+    pReverbReduction  = parameters.getRawParameterValue ("reverbReduction");
 
     updateBinMapping (44100.0);
 }
 
-void OtokirisAudioProcessor::getHeatmapData (std::array<float, numBands * numSlots>& outPan,
-                                             std::array<float, numBands * numSlots>& outDepth) const noexcept
+OtokirisAudioProcessor::StateSnapshot OtokirisAudioProcessor::getAbSlot (bool slotB) const
 {
+    const juce::ScopedLock sl (uiStateLock);
+    return slotB ? abSlotB : abSlotA;
+}
+
+void OtokirisAudioProcessor::setAbSlot (bool slotB, const StateSnapshot& snapshot)
+{
+    const juce::ScopedLock sl (uiStateLock);
+    if (slotB)
+        abSlotB = snapshot;
+    else
+        abSlotA = snapshot;
+}
+
+bool OtokirisAudioProcessor::getHeatmapData (std::array<float, numBands * numSlots>& outPan,
+                                             std::array<float, numBands * numSlots>& outDepth,
+                                             bool forceCopy) const noexcept
+{
+    bool updated = false;
     if ((middleGridState.load (std::memory_order_acquire) & 0x4) != 0)
     {
         const int prev = middleGridState.exchange (readGridIndex, std::memory_order_acq_rel);
         readGridIndex = prev & 0x3;
+        updated = true;
     }
-    outPan = heatmapGrids[(size_t) readGridIndex].pan;
-    outDepth = heatmapGrids[(size_t) readGridIndex].depth;
+    if (updated || forceCopy)
+    {
+        outPan = heatmapGrids[(size_t) readGridIndex].pan;
+        outDepth = heatmapGrids[(size_t) readGridIndex].depth;
+    }
+    return updated;
 }
 
 float OtokirisAudioProcessor::warpPan (float pan, float positionScale) noexcept
@@ -123,12 +164,15 @@ void OtokirisAudioProcessor::updateBinMapping (double sampleRate)
 
 void OtokirisAudioProcessor::resetSTFTBuffers()
 {
-    inputFifo[0].assign (fftSize, 0.0f);
-    inputFifo[1].assign (fftSize, 0.0f);
-    outputOlaBuffer[0].assign (olaBufferSize, 0.0f);
-    outputOlaBuffer[1].assign (olaBufferSize, 0.0f);
+    std::fill (inputFifo[0].begin(), inputFifo[0].end(), 0.0f);
+    std::fill (inputFifo[1].begin(), inputFifo[1].end(), 0.0f);
+    std::fill (outputOlaBuffer[0].begin(), outputOlaBuffer[0].end(), 0.0f);
+    std::fill (outputOlaBuffer[1].begin(), outputOlaBuffer[1].end(), 0.0f);
+    std::fill (bypassDelayBuffer[0].begin(), bypassDelayBuffer[0].end(), 0.0f);
+    std::fill (bypassDelayBuffer[1].begin(), bypassDelayBuffer[1].end(), 0.0f);
     fifoWritePos = 0;
     olaReadPos = 0;
+    bypassDelayPos = 0;
     samplesSinceLastHop = 0;
     leftFFTData.fill (0.0f);
     rightFFTData.fill (0.0f);
@@ -139,8 +183,8 @@ void OtokirisAudioProcessor::resetSTFTBuffers()
     heatmapGrids[(size_t) writeGridIndex].depth.fill (0.0f);
     const int prev = middleGridState.exchange (writeGridIndex | 0x4, std::memory_order_acq_rel);
     writeGridIndex = prev & 0x3;
-    smoothedMaskGain.assign ((size_t) (fftSize / 2 + 1), 1.0f);
-    rawMask.assign ((size_t) (fftSize / 2 + 1), 1.0f);
+    std::fill (smoothedMaskGain.begin(), smoothedMaskGain.end(), 1.0f);
+    std::fill (rawMask.begin(), rawMask.end(), 1.0f);
     silentSampleCount = 0;
 }
 
@@ -154,12 +198,13 @@ void OtokirisAudioProcessor::prepareToPlay (double sampleRate, int)
     inputFifo[1].resize (fftSize, 0.0f);
     outputOlaBuffer[0].resize (olaBufferSize, 0.0f);
     outputOlaBuffer[1].resize (olaBufferSize, 0.0f);
+    bypassDelayBuffer[0].resize (fftSize - 1, 0.0f);
+    bypassDelayBuffer[1].resize (fftSize - 1, 0.0f);
 
     updateBinMapping (sr);
     resetSTFTBuffers();
 
-    const auto* gainParam = parameters.getRawParameterValue ("outputVolume");
-    const float initialGain = gainParam != nullptr ? gainParam->load() : 1.0f;
+    const float initialGain = pOutputVolume != nullptr ? pOutputVolume->load (std::memory_order_relaxed) : 1.0f;
     smoothedOutputGain.reset (sr, 0.02);
     smoothedOutputGain.setCurrentAndTargetValue (initialGain);
 
@@ -206,7 +251,7 @@ inline float smoothMask (float dist, float halfSpan, float softness) noexcept
 }
 }
 
-void OtokirisAudioProcessor::processSTFTFrame()
+void OtokirisAudioProcessor::processSTFTFrame (bool allowSignalHeatmapFallback)
 {
     // Extract last fftSize samples from circular inputFifo with analysis window
     for (int i = 0; i < fftSize; ++i)
@@ -224,34 +269,21 @@ void OtokirisAudioProcessor::processSTFTFrame()
     fft.performRealOnlyForwardTransform (leftFFTData.data());
     fft.performRealOnlyForwardTransform (rightFFTData.data());
 
-    // Parameters
-    const auto* freqCentreParam = parameters.getRawParameterValue ("frequencyCentre");
-    const auto* freqWidthParam = parameters.getRawParameterValue ("frequencyWidth");
-    const auto* panCentreParam = parameters.getRawParameterValue ("positionCentre");
-    const auto* panWidthParam = parameters.getRawParameterValue ("positionWidth");
-    const auto* panScaleParam = parameters.getRawParameterValue ("positionScale");
-    const auto* depthCentreParam = parameters.getRawParameterValue ("depthCentre");
-    const auto* depthWidthParam = parameters.getRawParameterValue ("depthWidth");
-    const auto* extAmountParam = parameters.getRawParameterValue ("extractionAmount");
-    const auto* maskSoftParam = parameters.getRawParameterValue ("maskSoftness");
-    const auto* invertParam = parameters.getRawParameterValue ("invertArea");
-    const auto* reverbRedParam = parameters.getRawParameterValue ("reverbReduction");
+    // Cached parameters (zero string lookups on audio thread)
+    const float freqCentre   = pFrequencyCentre  != nullptr ? pFrequencyCentre->load (std::memory_order_relaxed) : 0.5f;
+    const float freqWidth    = pFrequencyWidth   != nullptr ? pFrequencyWidth->load (std::memory_order_relaxed) : 0.67f;
+    const float panCentre    = pPositionCentre   != nullptr ? pPositionCentre->load (std::memory_order_relaxed) : 0.0f;
+    const float panWidth     = pPositionWidth    != nullptr ? pPositionWidth->load (std::memory_order_relaxed) : 0.55f;
+    const float panScale     = pPositionScale    != nullptr ? pPositionScale->load (std::memory_order_relaxed) : 0.5f;
+    const float depthCentre  = pDepthCentre      != nullptr ? pDepthCentre->load (std::memory_order_relaxed) : 0.5f;
+    const float depthWidth   = pDepthWidth       != nullptr ? pDepthWidth->load (std::memory_order_relaxed) : 1.0f;
+    const float extAmount    = pExtractionAmount != nullptr ? pExtractionAmount->load (std::memory_order_relaxed) : 1.0f;
+    const float maskSoftness = juce::jmax (0.005f, pMaskSoftness != nullptr ? pMaskSoftness->load (std::memory_order_relaxed) : 0.15f);
+    const bool invert        = pInvertArea       != nullptr && pInvertArea->load (std::memory_order_relaxed) > 0.5f;
+    const float reverbRed    = pReverbReduction  != nullptr ? pReverbReduction->load (std::memory_order_relaxed) : 0.0f;
 
-    const float freqCentre = freqCentreParam != nullptr ? freqCentreParam->load() : 0.5f;
-    const float freqWidth = freqWidthParam != nullptr ? freqWidthParam->load() : 0.67f;
-    const float panCentre = panCentreParam != nullptr ? panCentreParam->load() : 0.0f;
-    const float panWidth = panWidthParam != nullptr ? panWidthParam->load() : 0.55f;
-    const float panScale = panScaleParam != nullptr ? panScaleParam->load() : 0.5f;
-    const float depthCentre = depthCentreParam != nullptr ? depthCentreParam->load() : 0.5f;
-    const float depthWidth = depthWidthParam != nullptr ? depthWidthParam->load() : 1.0f;
-    const float extAmount = extAmountParam != nullptr ? extAmountParam->load() : 1.0f;
-    const float maskSoftness = juce::jmax (0.005f, maskSoftParam != nullptr ? maskSoftParam->load() : 0.15f);
-    const bool invert = invertParam != nullptr && invertParam->load() > 0.5f;
-    const float reverbRed = reverbRedParam != nullptr ? reverbRedParam->load() : 0.0f;
-
-    const auto* noVisualParam = parameters.getRawParameterValue ("noVisual");
-    const bool noVisual = noVisualParam != nullptr && noVisualParam->load() > 0.5f;
-    const bool updateHeatmap = !noVisual && hostPlaying.load (std::memory_order_relaxed);
+    const bool noVisual      = pNoVisual         != nullptr && pNoVisual->load (std::memory_order_relaxed) > 0.5f;
+    const bool updateHeatmap = !noVisual && (hostPlaying.load (std::memory_order_relaxed) || allowSignalHeatmapFallback);
     if (updateHeatmap)
     {
         // Decay accumulator for responsive transients
@@ -398,10 +430,12 @@ void OtokirisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     if (numSamples <= 0)
         return;
 
+    bool hasValidPlayhead = false;
     if (auto* hostPlayHead = getPlayHead())
     {
         if (auto position = hostPlayHead->getPosition())
         {
+            hasValidPlayhead = true;
             const auto playing = position->getIsPlaying() || isNonRealtime();
             const auto wasPlaying = hostPlaying.load();
             hostPlaying.store (playing);
@@ -445,8 +479,7 @@ void OtokirisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     auto* leftOut = buffer.getWritePointer (0);
     auto* rightOut = numTotalOut > 1 ? buffer.getWritePointer (1) : nullptr;
 
-    const auto* gainParam = parameters.getRawParameterValue ("outputVolume");
-    const float outputGain = gainParam != nullptr ? gainParam->load() : 1.0f;
+    const float outputGain = pOutputVolume != nullptr ? pOutputVolume->load (std::memory_order_relaxed) : 1.0f;
     smoothedOutputGain.setTargetValue (outputGain);
 
     // Check input activity to skip STFT processing during prolonged silence (L7)
@@ -455,13 +488,17 @@ void OtokirisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     {
         for (int s = 0; s < numSamples; ++s)
         {
-            if (std::abs (leftIn[s]) > 1e-7f || (rightIn != nullptr && std::abs (rightIn[s]) > 1e-7f))
+            const float l = std::isfinite (leftIn[s]) ? leftIn[s] : 0.0f;
+            const float r = (rightIn != nullptr && std::isfinite (rightIn[s])) ? rightIn[s] : 0.0f;
+            if (std::abs (l) > 1e-7f || std::abs (r) > 1e-7f)
             {
                 blockHasSignal = true;
                 break;
             }
         }
     }
+
+    const bool signalHeatmapFallback = !hasValidPlayhead && blockHasSignal;
 
     if (blockHasSignal)
     {
@@ -480,21 +517,27 @@ void OtokirisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     for (int s = 0; s < numSamples; ++s)
     {
+        // Guard input samples against NaN/Inf so STFT/OLA buffers can never be permanently poisoned
+        const float inL = (leftIn != nullptr && std::isfinite (leftIn[s])) ? leftIn[s] : 0.0f;
+        const float inR = (rightIn != nullptr && std::isfinite (rightIn[s])) ? rightIn[s] : 0.0f;
+
         // Push incoming samples to input circular FIFO
-        inputFifo[0][(size_t) fifoWritePos] = leftIn != nullptr ? leftIn[s] : 0.0f;
-        inputFifo[1][(size_t) fifoWritePos] = rightIn != nullptr ? rightIn[s] : 0.0f;
+        inputFifo[0][(size_t) fifoWritePos] = inL;
+        inputFifo[1][(size_t) fifoWritePos] = inR;
         fifoWritePos = (fifoWritePos + 1) % fftSize;
 
         if (++samplesSinceLastHop >= hopSize)
         {
             samplesSinceLastHop = 0;
-            processSTFTFrame();
+            processSTFTFrame (signalHeatmapFallback);
         }
 
         // Pull processed sample from output overlap-add buffer (sample-accurate gain smoothing)
         const float gain = smoothedOutputGain.getNextValue();
-        const float outL = outputOlaBuffer[0][(size_t) olaReadPos] * gain;
-        const float outR = outputOlaBuffer[1][(size_t) olaReadPos] * gain;
+        float outL = outputOlaBuffer[0][(size_t) olaReadPos] * gain;
+        float outR = outputOlaBuffer[1][(size_t) olaReadPos] * gain;
+        if (! std::isfinite (outL)) outL = 0.0f;
+        if (! std::isfinite (outR)) outR = 0.0f;
 
         outputOlaBuffer[0][(size_t) olaReadPos] = 0.0f;
         outputOlaBuffer[1][(size_t) olaReadPos] = 0.0f;
@@ -513,6 +556,67 @@ void OtokirisAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     }
 }
 
+void OtokirisAudioProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer,
+                                                   juce::MidiBuffer& midiMessages)
+{
+    juce::ScopedNoDenormals noDenormals;
+    juce::ignoreUnused (midiMessages);
+
+    const int numSamples = buffer.getNumSamples();
+    const int delayLen = (int) bypassDelayBuffer[0].size();
+    if (numSamples <= 0 || delayLen <= 0)
+        return;
+
+    const int numCh = juce::jmin (buffer.getNumChannels(), 2);
+    auto* ch0 = numCh > 0 ? buffer.getWritePointer (0) : nullptr;
+    auto* ch1 = numCh > 1 ? buffer.getWritePointer (1) : nullptr;
+
+    for (int s = 0; s < numSamples; ++s)
+    {
+        const float inL = (ch0 != nullptr && std::isfinite (ch0[s])) ? ch0[s] : 0.0f;
+        const float inR = (ch1 != nullptr && std::isfinite (ch1[s])) ? ch1[s] : inL;
+
+        const float dL = bypassDelayBuffer[0][(size_t) bypassDelayPos];
+        const float dR = bypassDelayBuffer[1][(size_t) bypassDelayPos];
+
+        bypassDelayBuffer[0][(size_t) bypassDelayPos] = inL;
+        bypassDelayBuffer[1][(size_t) bypassDelayPos] = inR;
+        bypassDelayPos = (bypassDelayPos + 1) % delayLen;
+
+        if (ch0 != nullptr && ch1 != nullptr)
+        {
+            ch0[s] = dL;
+            ch1[s] = dR;
+        }
+        else if (ch0 != nullptr)
+        {
+            ch0[s] = (dL + dR) * 0.5f;
+        }
+    }
+}
+
+void OtokirisAudioProcessor::sanitizeStateTree (juce::ValueTree& tree)
+{
+    for (int i = 0; i < tree.getNumChildren(); ++i)
+    {
+        auto child = tree.getChild (i);
+        if (! child.hasType ("PARAM"))
+            continue;
+
+        const juce::String id = child.getProperty ("id").toString();
+        auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (parameters.getParameter (id));
+        if (ranged == nullptr)
+            continue;
+
+        const auto range = ranged->getNormalisableRange();
+        const float rawVal = (float) child.getProperty ("value", ranged->convertFrom0to1 (ranged->getDefaultValue()));
+        const float safeVal = std::isfinite (rawVal)
+            ? juce::jlimit (range.start, range.end, rawVal)
+            : ranged->convertFrom0to1 (ranged->getDefaultValue());
+        child.setProperty ("value", safeVal, nullptr);
+    }
+}
+
 juce::AudioProcessorEditor* OtokirisAudioProcessor::createEditor()
 {
     return new OtokirisAudioProcessorEditor (*this);
@@ -520,7 +624,43 @@ juce::AudioProcessorEditor* OtokirisAudioProcessor::createEditor()
 
 void OtokirisAudioProcessor::getStateInformation (juce::MemoryBlock& destination)
 {
-    if (auto state = parameters.copyState(); auto xml = state.createXml())
+    auto state = parameters.copyState();
+
+    // Persist UI theme & A/B slots inside state tree (separate child nodes ignored by APVTS params)
+    state.removeChild (state.getChildWithName ("OTOKIRI_UI"), nullptr);
+    juce::ValueTree uiNode ("OTOKIRI_UI");
+    uiNode.setProperty ("darkTheme", darkTheme.load (std::memory_order_relaxed), nullptr);
+    uiNode.setProperty ("cyanTheme", cyanTheme.load (std::memory_order_relaxed), nullptr);
+    uiNode.setProperty ("activeAbSlotB", activeAbSlotB.load (std::memory_order_relaxed), nullptr);
+
+    auto writeSlot = [&] (const char* name, const StateSnapshot& snap)
+    {
+        if (! snap.hasValue)
+            return;
+        juce::ValueTree node (name);
+        node.setProperty ("posCentre", snap.posCentre, nullptr);
+        node.setProperty ("posWidth", snap.posWidth, nullptr);
+        node.setProperty ("freqCentre", snap.freqCentre, nullptr);
+        node.setProperty ("freqWidth", snap.freqWidth, nullptr);
+        node.setProperty ("depthCentre", snap.depthCentre, nullptr);
+        node.setProperty ("depthWidth", snap.depthWidth, nullptr);
+        node.setProperty ("extAmount", snap.extAmount, nullptr);
+        node.setProperty ("maskSoftness", snap.maskSoftness, nullptr);
+        node.setProperty ("reverbRed", snap.reverbRed, nullptr);
+        node.setProperty ("outputVol", snap.outputVol, nullptr);
+        node.setProperty ("invert", snap.invert, nullptr);
+        uiNode.appendChild (node, nullptr);
+    };
+
+    {
+        const juce::ScopedLock sl (uiStateLock);
+        writeSlot ("SlotA", abSlotA);
+        writeSlot ("SlotB", abSlotB);
+    }
+
+    state.appendChild (uiNode, nullptr);
+
+    if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destination);
 }
 
@@ -530,8 +670,58 @@ void OtokirisAudioProcessor::setStateInformation (const void* data, int sizeInBy
         return;
 
     if (auto xmlState = getXmlFromBinary (data, sizeInBytes))
-        if (xmlState->hasTagName (parameters.state.getType()))
-            parameters.replaceState (juce::ValueTree::fromXml (*xmlState));
+    {
+        if (! xmlState->hasTagName (parameters.state.getType()))
+            return;
+
+        auto tree = juce::ValueTree::fromXml (*xmlState);
+        if (! tree.isValid())
+            return;
+
+        // Extract UI state node before replacing APVTS parameter tree
+        if (auto uiNode = tree.getChildWithName ("OTOKIRI_UI"); uiNode.isValid())
+        {
+            darkTheme.store ((bool) uiNode.getProperty ("darkTheme", true), std::memory_order_relaxed);
+            cyanTheme.store ((bool) uiNode.getProperty ("cyanTheme", true), std::memory_order_relaxed);
+            activeAbSlotB.store ((bool) uiNode.getProperty ("activeAbSlotB", false), std::memory_order_relaxed);
+
+            auto readFinite = [] (const juce::ValueTree& n, const char* prop, float defVal, float minVal, float maxVal)
+            {
+                const float v = (float) n.getProperty (prop, defVal);
+                return std::isfinite (v) ? juce::jlimit (minVal, maxVal, v) : defVal;
+            };
+
+            auto readSlot = [&] (const char* name) -> StateSnapshot
+            {
+                StateSnapshot snap;
+                if (auto node = uiNode.getChildWithName (name); node.isValid())
+                {
+                    snap.hasValue     = true;
+                    snap.posCentre    = readFinite (node, "posCentre", 0.0f, -1.0f, 1.0f);
+                    snap.posWidth     = readFinite (node, "posWidth", 0.55f, 0.05f, 1.0f);
+                    snap.freqCentre   = readFinite (node, "freqCentre", 0.5f, 0.0f, 1.0f);
+                    snap.freqWidth    = readFinite (node, "freqWidth", 0.67f, 0.02f, 1.0f);
+                    snap.depthCentre  = readFinite (node, "depthCentre", 0.5f, 0.0f, 1.0f);
+                    snap.depthWidth   = readFinite (node, "depthWidth", 1.0f, 0.02f, 1.0f);
+                    snap.extAmount    = readFinite (node, "extAmount", 1.0f, 0.0f, 1.0f);
+                    snap.maskSoftness = readFinite (node, "maskSoftness", 0.15f, 0.0f, 1.0f);
+                    snap.reverbRed    = readFinite (node, "reverbRed", 0.0f, 0.0f, 1.0f);
+                    snap.outputVol    = readFinite (node, "outputVol", 1.0f, 0.0f, 1.0f);
+                    snap.invert       = (bool) node.getProperty ("invert", false);
+                }
+                return snap;
+            };
+
+            const juce::ScopedLock sl (uiStateLock);
+            abSlotA = readSlot ("SlotA");
+            abSlotB = readSlot ("SlotB");
+            tree.removeChild (uiNode, nullptr);
+        }
+
+        sanitizeStateTree (tree);
+        parameters.replaceState (tree);
+        updateHostDisplay();
+    }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

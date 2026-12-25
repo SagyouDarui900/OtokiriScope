@@ -36,6 +36,10 @@ private:
 
     std::array<float, OtokirisAudioProcessor::numBands * OtokirisAudioProcessor::numSlots> rawPanData {};
     std::array<float, OtokirisAudioProcessor::numBands * OtokirisAudioProcessor::numSlots> rawDepthData {};
+    float lastRenderedColourScale = -1.0f;
+    bool lastWasPlaying = false;
+    double lastTimeSeconds = -1.0;
+    bool lastNoVisual = false;
 
     bool draggingPosition = false;
     bool hasSavedPosition = false;
@@ -65,27 +69,9 @@ private:
 
     juce::Rectangle<float> getScopeNormalizedRect (int scopeIndex) const;
 
-    // A/B snapshot
-    struct StateSnapshot
-    {
-        float posCentre = 0.0f;
-        float posWidth = 0.55f;
-        float freqCentre = 0.5f;
-        float freqWidth = 0.67f;
-        float depthCentre = 0.5f;
-        float depthWidth = 1.0f;
-        float extAmount = 1.0f;
-        float maskSoftness = 0.15f;
-        float reverbRed = 0.0f;
-        float outputVol = 1.0f;
-        bool invert = false;
-        bool hasValue = false;
-    };
-    StateSnapshot slotA;
-    StateSnapshot slotB;
     bool isSlotB = false;
 
-    void updateHeatmapImages();
+    bool updateHeatmapImages (bool forceRebuild = false);
     void applyPreset (int presetId);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OtokirisAudioProcessorEditor)
